@@ -228,6 +228,7 @@ class Standby:
         self.conn, self.rep, self.job, self.able = None, None, None, False
         self.end, self.to, self.silent, self.left = None, None, False, False
         self.lock, self.dog = threading.Lock(), Watchdog(self._silence)
+        self.on_page = lambda conn, msg: None
 
     def hello(self):
         return dict(t="hello", role="standby", port=self.door.port, run=self.run)
@@ -260,6 +261,9 @@ class Standby:
         self.dog.hear()
         if t == "welcome":
             self.conn, self.rep = conn, None
+            self.on_page(conn, msg)
+        elif t in ("page", "chat", "digest"):
+            self.on_page(conn, msg)
         elif t == "ping":
             conn.send(dict(t="pong"))
         elif t == "table":

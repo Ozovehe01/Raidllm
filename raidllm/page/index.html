@@ -1,0 +1,53 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>raidllm</title>
+<meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+<link rel="icon" href="/icon.svg">
+<link rel="stylesheet" href="/app.css">
+</head>
+<body>
+<a class="skip" href="#ask">Skip to the message box</a>
+<div id="app">
+  <aside id="side" aria-label="Conversations">
+    <div class="side-top">
+      <button id="new" class="wide"></button>
+      <button id="shut" class="icon" aria-label="Hide the conversation list"></button>
+    </div>
+    <label class="find"><span class="hide">Search conversations</span><input id="find" type="search" placeholder="Search" autocomplete="off"></label>
+    <nav id="list"></nav>
+    <button id="who"></button>
+  </aside>
+  <div id="veil" hidden></div>
+  <main id="main">
+    <header id="top">
+      <button id="menu" class="icon" aria-label="Show the conversation list"></button>
+      <button id="model" aria-haspopup="dialog"></button>
+      <button id="strip" aria-label="Show your computers"></button>
+      <button id="more" class="icon" aria-label="Conversation options" aria-haspopup="menu"></button>
+    </header>
+    <div id="notice" role="status" hidden></div>
+    <div id="scroll"><div id="sheet"><div id="cable"></div><div id="flow"></div></div></div>
+    <button id="down" class="icon" aria-label="Go to the newest message" hidden></button>
+    <form id="form">
+      <div id="files"></div>
+      <textarea id="ask" rows="1" aria-label="Message"></textarea>
+      <div class="tools">
+        <button type="button" id="attach" class="icon" aria-label="Add text files"></button>
+        <button type="button" id="think" aria-pressed="false"></button>
+        <button type="button" id="taste" aria-haspopup="menu"></button>
+        <span id="room"></span>
+        <button id="send" class="icon main" aria-label="Send"></button>
+      </div>
+      <input id="pick" type="file" multiple hidden>
+    </form>
+    <p id="fine"></p>
+    <div id="toasts" role="status"></div>
+  </main>
+  <aside id="panel" hidden></aside>
+</div>
+<div id="drop" hidden>Drop text files to add them</div>
+<script type="module" src="/app.js"></script>
+</body>
+</html>

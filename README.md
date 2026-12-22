@@ -5,6 +5,8 @@ model too big for any one of them can run on all of them together. If one of the
 disappears in the middle of an answer, the others carry on from the same word. That
 includes the one you are typing on: another computer takes over and finishes.
 
+![The chat page. The main computer was killed in the middle of this answer, and a mark shows the word where another one carried on.](docs/page.png)
+
 ## Set up
 
 On **every** computer (Python 3.10 or newer):
@@ -40,12 +42,45 @@ Then the main computer asks you to allow it:
 - `once` lets it in until the main computer stops.
 - `n` refuses.
 
-When every computer is listed, press Enter on the main one and choose a model from
-the menu. The menu is worked out from the memory that is really free, and says
+**The chat page** opens in your browser. If it does not, open the address printed in
+the window. You can also do all of the above there: see the code, allow a computer,
+choose a model. Or stay in the window: when every computer is listed, press Enter on
+the main one and choose a model from the menu. The menu is worked out from the memory that is really free, and says
 which models fit, roughly how fast they will be, and which would survive losing a
 computer. The main computer downloads the model and passes it on to the others.
 
-While chatting:
+### The chat page
+
+Every computer has the page, and all of them show the same conversations, live. Ask
+on one and read on another. When the main computer is lost, the page on the computer
+beside you stays open and the answer continues in it.
+
+- Answers with headings, tables, code and formulas; stop, continue, answer again.
+- Edit a question or ask for another answer: old versions are kept, and you switch
+  between them.
+- Think first (Qwen3 models), and three levels of variety: exact, balanced, lively.
+- Add text files by button, by dropping them on the page or by pasting a long text.
+- Web pages, drawings and JavaScript written by the model run beside the chat, shut
+  off from the internet, your files and the page.
+- Search, pin, rename, save, delete; instructions for every conversation; light and
+  dark; works on a small screen. `Ctrl K` finds or does anything.
+
+And what you can only do here:
+
+- **Word choices.** See how sure the model was of each word, and what else it
+  considered. Pick another word, and it goes on from there as a new version.
+- **The cable.** Beside every conversation runs a ribbon cable. Each wire is one layer
+  of the model, in the colour of the computer that holds it. Where a computer left,
+  its wires are cut and go on in the colour of whoever took them over, and a tag in
+  the text marks the word, with how long the pause was. It is drawn from what really
+  happened, and kept with the answer.
+- **Your computers.** Who holds which layers, who has the live copies, and what would
+  happen if any of them left now.
+
+The page is served to its own computer only, at `127.0.0.1`. Other computers cannot
+open it; they have their own.
+
+### In the window
 
 | Command | What it does |
 |---|---|
@@ -74,6 +109,33 @@ If a computer is not found by itself, use the address shown on the main one:
 `raidllm join 192.168.1.20:7420`. A firewall may ask for permission the first time.
 The main computer has to be reachable (TCP port 7420, and UDP 7421 for finding it).
 For others to take over from it, they must be allowed to receive connections as well.
+
+## Bringing a class or a club together
+
+Before anybody carries a laptop anywhere, `plan` works out whether the group's laptops
+are enough, how many are missing, and how fast it would be:
+
+```bash
+raidllm plan deepseek-v4.1-flash --laptops 45x16 --chats 20
+```
+
+`45x16` means 45 laptops with 16 GB. Write `5x32@60` for five with 32 GB that read 60 GB a
+second. How fast a laptop reads its memory decides the speed, so let everyone measure
+theirs and send you the result:
+
+```bash
+raidllm plan --measure
+```
+
+Very large models are "mixtures of experts": they read only a few percent of themselves
+for each word. That is why slow laptops can carry them at all, and it is where to cut. One
+layer of DeepSeek V4.1 Flash takes 7.8 GB, too much for many laptops, but one of its
+experts takes 20 MB, so any laptop can hold some.
+
+**raidllm can plan these models but not run them yet.** It runs the ones in the table below.
+The estimate was checked against eleven real laptops running a model of 975 billion
+numbers ([Cascadia](https://arxiv.org/abs/2610.07219)): it came within 8% of their measured
+speed. It says nothing about how long the first word takes after a long question.
 
 ## Models
 
@@ -106,8 +168,17 @@ never needs that much disk at once. It can be interrupted and continues later.
 - Anyone on the same network can see that a main computer is running, and its name.
 - A computer that takes over is recognised because the main one introduced it. It gets
   a separate key for each of the others and never learns their own keys.
-- Every computer you let in holds a live copy of the conversation (in memory, not on
-  disk), and shows it when it takes over. Only let in computers you trust.
+- **Conversations are not private between paired computers.** There are no separate
+  accounts: whoever uses a paired computer sees all of them, and may change and delete
+  them. This is meant for the computers of one person, or of people who share
+  everything. Every computer you let in keeps a copy on its disk, in
+  `~/.raidllm/chats`, readable only by its user but not encrypted. Only let in
+  computers you trust. One let in with `once` keeps them in memory only.
+- Deleting a conversation deletes it on every paired computer, on those that are off as
+  soon as they connect again. A computer you remove keeps what it already had.
+- The chat page needs a key that is part of the address printed in the window. Other
+  web sites and other users of the computer cannot use it without that key. The page
+  loads nothing from the internet, and text from the model is never treated as HTML.
 
 ## How it survives a loss
 
@@ -127,7 +198,13 @@ same order, so they agree on the next one without a vote. They keep their layers
 memory while doing so, and the unfinished answer continues on the new one's screen.
 
 If the network splits, both halves may carry on. When they meet again the half with
-more computers keeps the chat, and the other joins it.
+more computers keeps the chat, and the other joins it. Conversations are kept as trees
+to which messages are only ever added, so whatever both halves wrote is merged and
+nothing is lost.
+
+Chance does not get in the way. When an answer may vary, the dice for each word are
+worked out from the answer's own number and the position of the word. Every computer
+rolls the same, so the one that takes over carries on as the lost one would have.
 
 The same copying is used between healthy computers to move layers and even out the
 load, for example after a loss.
@@ -142,7 +219,12 @@ load, for example after a loss.
   loss in that moment still loses no text, but the conversation has to be reread.
 - It computes on the processor only, not on graphics cards.
 - Reading a long text is slower than with uncompressed weights.
-- Text only, one conversation at a time, always the most likely word.
+- Text only: no pictures, no PDFs, no search on the web. One answer is written at a
+  time; other questions wait for their turn.
+- Balanced and lively answers are somewhat slower than exact ones, because the small
+  model guesses the next words right less often.
+- The page remembers which words the model was unsure of, not whether it was right. A
+  model can be sure and wrong.
 - Tested with SmolLM2 1.7B and Qwen3 8B, as separate processes on one Linux machine.
   Takeovers were also tested with a separate virtual network for each. The other
   models are checked against their published files but were not run. Not yet tested
@@ -159,6 +241,10 @@ python tests/layout.py
 ```
 
 ```bash
+python tests/plan.py
+```
+
+```bash
 RAIDLLM_HOME=~/.raidllm python tests/cluster.py kill
 ```
 
@@ -166,7 +252,13 @@ RAIDLLM_HOME=~/.raidllm python tests/cluster.py kill
 RAIDLLM_HOME=~/.raidllm python tests/takeover.py main
 ```
 
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/page.py lost
+```
+
 ## Credits and license
 
 Made by Abdulrahman Musa and Claude. Free to use, change and share under the
-[MIT License](LICENSE).
+[MIT License](LICENSE). The page uses the typefaces B612 (The B612 Project Authors) and
+Atkinson Hyperlegible Mono (Braille Institute), both under the
+[SIL Open Font License](raidllm/page/fonts).

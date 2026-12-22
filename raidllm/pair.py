@@ -120,7 +120,7 @@ class Pairing:
     def handle(self, s):
         """Runs on the connection's own thread."""
         s.settimeout(10)
-        if not self.busy.acquire(blocking=False):
+        if not self.busy.acquire(timeout=0.5):    # the last one may be a moment from done
             return _put(s, b"busy")
         try:
             wait = self.next_ok - time.monotonic()

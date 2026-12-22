@@ -137,7 +137,7 @@ class Session:
         self.dog.rest()
         if self.head:
             self.head.close()
-        for c in self.peers.values():
+        for c in list(self.peers.values()):
             if c:
                 c.close()
         for t in self.targets:
@@ -187,7 +187,7 @@ class Session:
     def _peers(self, now):
         """The head introduces devices to each other, with a key for each pair."""
         self.keys = {peer_id(p): bytes.fromhex(v["key"]) for p, v in now.items()}
-        for p in [p for p in self.peers if p not in now]:
+        for p in [p for p in list(self.peers) if p not in now]:
             c = self.peers.pop(p)
             if c:
                 c.close()

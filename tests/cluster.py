@@ -7,6 +7,7 @@ usage: RAIDLLM_HOME=... [MODEL=qwen3-8b] python tests/cluster.py SCENARIO
   relay    same as kill, with every device-to-device connection blocked
   two      two of three devices vanish at once
   memory   too few devices remain; one returns and the answer continues
+  varied   answers with chance in them: the same with and without guessing ahead and after a loss; stopping; odds
   speed    tokens per second by mode"""
 import json, os, random, signal, subprocess, sys, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -67,6 +68,27 @@ try:
                       "Write an SQL query that lists the five customers with the highest total orders, and explain it."):
                 o = h.generate(prompt(q), 40, mode=mode, k=k, eos=-1); n += len(o); s += h.t_end - h.t_start
             print(json.dumps(dict(mode=mode, tok_s=round(n / s, 2))), flush=True)
+    elif what == "varied":
+        q, n = prompt("Invent a name for a boat and tell its story."), 40
+        def same(a, b): return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), len(a))
+        a = h.generate(q, n, mode="plain", eos=-1, taste=(0.8, 7)); b = h.generate(q, n, eos=-1, taste=(0.8, 7), odds=True)
+        rate = h.stats["accepted"] / max(h.stats["guessed"], 1)
+        print(f"  plain and guessing ahead agree on {same(a, b)} of {n} words; {rate:.0%} of guesses used; one odds entry per word: {len(h.odds) == n}")
+        od = list(h.odds); x = h.generate(q, n, eos=-1, taste=(0.8, 8)); print(f"  another seed differs after {same(a, x)}"); assert same(a, x) < n
+        print("  odds of the first words:", [(tok.decode([t]), p, [(tok.decode([i]), z) for i, z in alt]) for t, (p, alt) in list(zip(b, od))[:4]])
+        def die(h):
+            if len(h.T) - len(q) >= 12 and procs[h.devs[1].name].poll() is None and not h.events: os.killpg(procs[h.devs[1].name].pid, signal.SIGKILL); time.sleep(.05)
+        c = h.generate(q, n, eos=-1, taste=(0.8, 7), hook=die); assert h.events, "nobody died"
+        print(f"  after a loss in the middle {same(a, c)} of {n} words agree")
+        def halt(h): h.halt = len(h.T) - len(q) >= 10
+        o = h.generate(q, n, eos=-1, hook=halt); assert 10 <= len(o) < 20, len(o)
+        long = prompt("What is that?", 180); t = time.monotonic(); at = []
+        def tick():
+            if h.reading: at.append(h.reading); h.halt = h.reading[0] > 200
+        h.tick = tick; o = h.generate(long, n, eos=-1); h.tick = lambda: None
+        print(f"  stopped while reading a text of {len(long)} tokens after {time.monotonic() - t:.1f}s, {at[-1]} read, {len(o)} words"); assert not o and len(h.ctag) >= len(h.T) - 1
+        print("  and then:", repr(tok.decode(h.generate(prompt("What is the capital of Nigeria?"), 12))), flush=True)
+        assert same(a, b) == n and same(a, c) == n
     else:
         N, st = 24, {}
         ref = h.generate(ids, N, mode="plain", eos=-1); base = list(h.ctag)

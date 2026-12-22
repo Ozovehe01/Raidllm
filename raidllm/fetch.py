@@ -67,7 +67,11 @@ def sha(path):
 _drawn = [0.0]
 
 
+watch = [lambda label, got, size: None]       # the chat page shows progress too
+
+
 def bar(label, got, size, t0, done=0):
+    watch[0](label, got, size)
     if got < size and time.monotonic() - _drawn[0] < 0.25:
         return
     _drawn[0] = time.monotonic()
@@ -229,6 +233,7 @@ def prepare(name, say=print):
                             ts["out"] = ts["embed"]      # shared table: compress a copy for output
                         _write(path, f, _pack(ts, m["q4"]))
                         print(f"\r  Compressing: {f.split('.')[0]}   ", end="", flush=True)
+                        watch[0]("Compressing", 0, 0)
         print()
         os.remove(local)
     say("  Checking...")

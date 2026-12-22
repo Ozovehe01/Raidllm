@@ -212,6 +212,20 @@ class Ends:
         return self.out.multiply(rms(x, self.norm, self.cfg.eps).to(self.dt)).float()
 
 
+def choose(logits, taste, pos):
+    """The next word for one row of logits. taste: (temperature, seed), or None for
+    always the likeliest. The dice for position pos depend only on the seed, so the
+    small and the big model, and a computer that takes over, all roll the same."""
+    if not taste or not taste[0]:
+        return int(logits.argmax())
+    temp, seed = taste
+    v, ids = (logits / temp).topk(min(40, len(logits)))
+    p = v.softmax(-1)
+    v, ids = v[(keep := p.cumsum(-1) - p < 0.9)], ids[keep]
+    dice = torch.rand(len(logits), generator=torch.Generator().manual_seed(seed * 1000003 + pos))[ids]
+    return int(ids[(v - (-dice.clamp(1e-12).log()).log()).argmax()])
+
+
 class Drafter:
     """Small whole model. Feeds itself only what changed since its last call."""
 
@@ -220,8 +234,8 @@ class Drafter:
         self.s = Slice(path, 0, self.ends.cfg.L, ctx, self.ends.dt)
         self.fed = []
 
-    def draft(self, toks, m):
-        """Continue `toks` greedily by m tokens."""
+    def draft(self, toks, m, taste=None, tick=lambda: None):
+        """Continue `toks` by m tokens."""
         common = 0
         for a, b in zip(self.fed, toks):
             if a != b:
@@ -231,11 +245,16 @@ class Drafter:
         new, out = toks[common:], []
         pos = common
         self.fed = self.fed[:common]
+        while len(new) > 128:                 # a long text, in pieces so that we can be interrupted
+            self.s.forward(self.ends.embed(new[:128]), pos)
+            self.fed, pos, new = self.fed + new[:128], pos + 128, new[128:]
+            if tick():
+                return []
         for _ in range(m):
             x = self.s.forward(self.ends.embed(new), pos)
             self.fed += new
             pos += len(new)
-            t = int(self.ends.logits(x[-1:]).argmax())
+            t = choose(self.ends.logits(x[-1:])[0], taste, pos)
             out.append(t)
             new = [t]
         return out

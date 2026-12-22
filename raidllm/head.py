@@ -8,7 +8,7 @@ from collections import deque
 from itertools import permutations
 from . import fetch, net
 from .succession import spare
-from .model import Drafter, Ends
+from .model import Drafter, Ends, choose
 
 CHUNK = 128
 
@@ -135,6 +135,13 @@ def arrange(p, main=None):
     return best[1]
 
 
+def _odds(row, y):
+    """How likely the chosen token was, and what else was: [p, [[token, p], ...]]."""
+    p = row.softmax(-1)
+    v, ids = p.topk(5)
+    return [round(float(p[y]), 3), [[i, round(q, 3)] for q, i in zip(v.tolist(), ids.tolist()) if i != y and q > 0.02]]
+
+
 def _same(a, b):
     """Length of the common start of two lists."""
     n = min(len(a), len(b))
@@ -162,6 +169,7 @@ class Head:
         self.watch, self.version, self.redo = {}, 0, False
         self.turn = dict(state="new")         # what the person is waiting for
         self.expect, self.names = {}, {}
+        self.halt, self.reading, self.tick = False, None, lambda: None
         self.stop = False
         self.port = door.port
 
@@ -176,7 +184,7 @@ class Head:
     def beacon(self):
         """What the local network may know about us."""
         with self.lock:
-            others = {d.uid for d in self.known.values() if not d.gone and not self.is_local(d)}
+            others = {d.uid for d in list(self.known.values()) if not d.gone and not self.is_local(d)}
         return dict(name=self.door.name, cluster=self.cluster, uid=self.uid, term=self.term,
                     machines=1 + len(others), steady=self.original and not self.slept)
 
@@ -190,7 +198,7 @@ class Head:
 
     def _line(self):
         """Tell everyone who comes after us, strongest first."""
-        cap = {d.uid: d.cap for d in self.known.values()}
+        cap = {d.uid: d.cap for d in list(self.known.values())}
         ws = sorted(self._able(), key=lambda w: (-cap.get(w.uid, 0), w.uid))
         order = [dict(uid=w.uid, name=w.name, addr=w.addr) for w in ws]
         me = dict(uid=self.uid, name=self.door.name, addr=(net.my_ip(), self.port))
@@ -304,9 +312,9 @@ class Head:
             while not self.arrivals.empty():
                 self.arrivals.get()
             self.current = self._describe()
-            for d in self.known.values():
+            for d in list(self.known.values()):
                 self._offer(d)
-            for w in self.watch.values():
+            for w in list(self.watch.values()):
                 w.able, w.sent = False, None
                 w.conn.send(self.current)
         self._line()
@@ -359,7 +367,7 @@ class Head:
         info = dict(ram=float(msg["ram"]), disk=float(msg["disk"]), rate=float(msg["rate"]),
                     run=str(msg["run"]), stored=dict(msg["stored"]))
         with self.lock:
-            for old in [d for d in self.known.values() if d.uid == uid and not d.gone]:
+            for old in [d for d in list(self.known.values()) if d.uid == uid and not d.gone]:
                 if old.info["run"] != info["run"] and time.monotonic() - old.seen < 1:
                     conn.send(dict(t="bye", final=True, why="This device is already connected from another window."))
                     return
@@ -380,9 +388,19 @@ class Head:
                     self._offer(d)
         self._line()
 
+    def tell(self, msg, w=None):
+        """Send something to the consoles of the others."""
+        for x in [w] if w else list(self.watch.values()):
+            x.conn.send(msg)
+
+    def on_page(self, w, msg):
+        """Something about the chat page, from another console."""
+
     def _from_watch(self, w, msg):
         t = msg["t"]
         w.seen = time.monotonic()
+        if t in ("do", "digest", "chat"):
+            return self.on_page(w, msg)
         if t == "want":
             c = self.current
             sets = {c["model"]: c["files"], c["guesser"]: c["gfiles"]} if c else {}
@@ -509,14 +527,14 @@ class Head:
         """The device whose loss would end everything, if nobody could replace us."""
         if self._able():
             return None
-        return next((d.id for d in self.known.values() if self.is_local(d)), None)
+        return next((d.id for d in list(self.known.values()) if self.is_local(d)), None)
 
     def _pair_key(self, a, b):
         """Known only to these two devices and the head that introduced them."""
         return hashlib.sha256(self.secret + f"{min(a.id, b.id)}-{max(a.id, b.id)}".encode()).hexdigest()
 
     def _share_peers(self):
-        live = [d for d in self.known.values() if not self.is_dead(d) and d.cap]
+        live = [d for d in list(self.known.values()) if not self.is_dead(d) and d.cap]
         for d in live:
             d.conn.send(dict(t="peers", peers={x.id: dict(addr=x.addr, key=self._pair_key(d, x)) for x in live if x is not d}))
 
@@ -884,19 +902,28 @@ class Head:
                 if time.monotonic() >= end:
                     return None
 
-    def _prefill(self, start):
+    def _prefill(self, start, halting=False):
         """Push committed tokens (all but the last) through every layer."""
-        n = len(self.T) - 1
-        for s in range(start, n, CHUNK):
-            self._send(s, self.T[s:min(s + CHUNK, n)])
-        while self.flight:
-            r = self._recv(5)
+        n, at = len(self.T) - 1, start
+        while at < n or self.flight:
+            while at < n and len(self.flight) <= 2 * len(self.devs):      # few enough to stop soon
+                self._send(at, self.T[at:min(at + CHUNK, n)])
+                at = min(at + CHUNK, n)
+            r = self._recv(0.1)
             if r:
                 self.ctag[r[0]:] = [self.gen] * r[1]
+            self.reading = (len(self.ctag), n) if n - start > CHUNK else None
+            self.tick()
+            if self.halt and halting:
+                break
+        self.reading = None
 
-    def generate(self, prompt, max_new, mode="pipe", k=3, on_loss="raid", hook=None, eos=None, emit=None):
+    def generate(self, prompt, max_new, mode="pipe", k=3, on_loss="raid", hook=None, eos=None, emit=None, taste=None,
+                 odds=False):
         """mode: plain (no guessing) | sync (guess k, wait) | pipe (send guesses
-        without waiting, so every device works at the same time)."""
+        without waiting, so every device works at the same time).
+        taste: see model.choose. odds: remember how sure the model was, in self.odds.
+        Setting self.halt ends it early."""
         eos = self.eos if eos is None else eos
         same = 0                              # an earlier turn may cover the start
         for a, b in zip(self.T[:len(self.ctag)], prompt[:-1]):
@@ -906,11 +933,11 @@ class Head:
         self.T, self.ctag = list(prompt), self.ctag[:same]
         self._replicate()
         self.stamps, self.stats, self.reused = [], dict(chunks=0, misses=0, guessed=0, accepted=0), same
-        self.events = []
+        self.events, self.odds = [], []
         t0 = time.monotonic()
         try:
             self._cancel()
-            self._prefill(same)
+            self._prefill(same, True)
         except Dead:
             self.ctag = self.ctag[:same]
             self.recover("restart")
@@ -922,6 +949,13 @@ class Head:
             try:
                 if hook:
                     hook(self)
+                if self.halt:
+                    self._cancel()
+                    self.halt, self.t_end = False, time.monotonic()
+                    out = self.T[len(prompt):]
+                    self.T = self.T[:len(self.ctag) + 1]      # stopped before the prompt was read
+                    self.ctag = self.ctag[:len(self.T) - 1]
+                    return out
                 self._join_step()
                 if self.epoch != epoch:
                     guess, sent, epoch = [], len(self.T) - 1, self.epoch
@@ -939,7 +973,7 @@ class Head:
                     sent = seq_len
                     r = self._recv(0)
                 elif room and can:
-                    guess += self.drafter.draft(self.T + guess, 1)
+                    guess += self.drafter.draft(self.T + guess, 1, taste, lambda: self.tick() or self.halt)
                     self.stats["guessed"] += 1
                     r = self._recv(0)
                 else:
@@ -948,7 +982,10 @@ class Head:
                     p, n, h = r
                     now, miss, fresh = time.monotonic(), False, []
                     self.ctag[p:] = []
-                    for y in self.ends.logits(h).argmax(-1).tolist():
+                    for row in self.ends.logits(h):
+                        y = choose(row, taste, len(self.T))
+                        if odds:
+                            self.odds.append(_odds(row, y))
                         self.ctag.append(self.gen)
                         self.T.append(y)
                         self.stamps.append(now)

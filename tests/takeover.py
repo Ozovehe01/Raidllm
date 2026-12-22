@@ -53,8 +53,9 @@ class Pc:
         return m
 signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped from outside"))
 def quiet(p):
-    """Longest gap between two pieces of an answer after a takeover, with what came before and after."""
-    log = p.log[next(i for i, (_, x) in enumerate(p.log) if "Ready after" in x):]
+    """Longest gap between two pieces of an answer after a loss, with what came before and after."""
+    at = lambda sign: [i for i, (_, x) in enumerate(p.log) if sign in x][:1]
+    log = p.log[(at("Ready after") or at("disappeared"))[0]:]      # the second: main stayed, a helper was lost
     g, i = max((b[0] - a[0], i) for i, (a, b) in enumerate(zip(log, log[1:]))); return f"{g:.1f}s, between {log[i][1][-25:]!r} and {log[i + 1][1][:25]!r}"
 def step(x): print(f"{time.monotonic() - T0:5.1f}s {x}", flush=True)
 cluster = secrets.token_hex(8); pcs = {}; trusted = dict(cluster=cluster, devices={})
