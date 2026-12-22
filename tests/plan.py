@@ -14,6 +14,9 @@ print("DeepSeek V4.1 Flash"); near("numbers in the experts, below the total (bil
 near("size of the download (GB)", (plan.need(m, 0, 0) + m["lookup"]) / 1e9, 510, .02)
 near("table: 2 modules x 3 orders x 8 heads x 2^24 rows x 256 (billion)", 2 * 3 * 8 * 2 ** 24 * 256 / 1e9, 196, .06)
 
+q = plan.giant("qwen3-30b-experts"); print("Qwen3 30B with experts"); near("numbers (billion)", q["total"] / 1e9, 30.5, .02); near("read for each word (billion)", q["active"] / 1e9, 3.3, .08)
+near("published 4-bit files (GB)", plan.need(q, 0, 0) / 1e9, 17.18, .02)
+
 # Cascadia (arXiv 2610.07219): Inkling, 975 billion numbers, on eleven laptops with 64 GB over gigabit cable.
 # 27.1 GB are read per token: 17.3 of experts (its dense layers counted as such), 9.83 of the rest. How fast its
 # laptops read is taken from their speed with 2 chats, too few to share work; the other rows are then predictions.

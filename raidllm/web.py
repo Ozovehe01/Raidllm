@@ -10,7 +10,7 @@ cannot use it without the key, which is part of the address that raidllm prints.
 import errno, hmac, json, os, queue, secrets, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
-from . import pair
+from . import pair, private
 
 PORT = int(os.environ.get("RAIDLLM_PAGE_PORT", 7422))
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page")
@@ -34,6 +34,7 @@ class Hub:
         self.chats, self.mine, self.view, self.live = chats, mine, {}, None
         self.subs, self.lock = [], threading.RLock()
         self.act = lambda a: dict(error="Still starting.")
+        self.key = lambda: None               # the owner's secret key, for paper
         self.far = None                       # leading: how to reach the pages on other computers
         chats.on_change = self.changed
 
@@ -49,7 +50,11 @@ class Hub:
             self.far(dict(t="page", ev=ev))
 
     def changed(self, patch):
-        self._emit(dict(t="chat", chat=patch), far=False)
+        mine = self.chats.shown(patch)
+        if mine and patch["id"] == self.chats.rules:
+            self._emit(dict(t="chat", chat=dict(mine, id="settings")), far=False)
+        elif mine and patch["id"] != "settings":
+            self._emit(dict(t="chat", chat=mine), far=False)
         if self.far:
             self.far(dict(t="chat", chat=patch))
 
@@ -64,12 +69,21 @@ class Hub:
             self.mine = new
             self._emit(dict(t="mine", mine=new), far=False)
 
-    def say(self, cid, nid, off, add):
-        """Part of an answer: text from position off on is replaced by add."""
+    def say(self, cid, nid, off, add, key=None):
+        """Part of an answer: text from position off on is replaced by add. key: for a
+        private one; only its owner can make the same key and read along."""
         with self.lock:
             old = self.live["text"] if self.live and self.live["nid"] == nid else ""
-            self.live = dict(cid=cid, nid=nid, text=old[:off] + add)
-            self._emit(dict(t="live", cid=cid, nid=nid, off=off, add=add))
+            self.live = dict(cid=cid, nid=nid, text=old[:off] + add, key=key)
+            ev = dict(t="live", cid=cid, nid=nid, off=off, add=add)
+            if self.chats.mine(cid):
+                self._emit(ev, far=not key)
+            if key and self.far:
+                self.far(dict(t="page", ev=self._sealed(ev, key)))
+
+    @staticmethod
+    def _sealed(ev, key):
+        return dict(t="live", cid=ev["cid"], nid=ev["nid"], box=private.lock(bytes.fromhex(key), [ev["off"], ev["add"]], ev["nid"]))
 
     def silent(self):
         self.live = None
@@ -80,23 +94,34 @@ class Hub:
             self.set_view(ev["view"])
             if not ev["view"].get("busy"):
                 self.live = None
+        elif ev["t"] == "live" and "box" in ev:
+            c, p = self.chats.d.get(ev["cid"]) or {}, self.chats.person
+            if c.get("owner") in p.by:
+                key = p.live(c["owner"], ev["cid"], ev["nid"])
+                x = private.unlock(key, ev["box"], ev["nid"])
+                if x:
+                    self.say(ev["cid"], ev["nid"], *x, key.hex())
         elif ev["t"] == "live":
             self.say(ev["cid"], ev["nid"], ev["off"], ev["add"])
         elif ev["t"] == "note":
             self._emit(ev)
 
-    def catch_up(self):
+    def catch_up(self, far=False):
         """What a page needs that has just opened (or a computer that just joined)."""
-        out = [dict(t="view", view=self.view)]
-        if self.live:
-            out.append(dict(t="live", cid=self.live["cid"], nid=self.live["nid"], off=0, add=self.live["text"]))
+        out, x = [dict(t="view", view=self.view)], self.live
+        if x:
+            ev = dict(t="live", cid=x["cid"], nid=x["nid"], off=0, add=x["text"])
+            if far and x.get("key"):
+                out.append(self._sealed(ev, x["key"]))
+            elif far or self.chats.mine(x["cid"]):
+                out.append(ev)
         return out
 
     def subscribe(self):
         q = queue.Queue(5000)
         q.dead = False
         with self.lock:
-            for ev in [dict(t="hello", chats=self.chats.list(), mine=self.mine, settings=self.chats.full("settings"))] \
+            for ev in [dict(t="hello", chats=self.chats.list(), mine=self.mine, settings=self.chats.full(self.chats.rules))] \
                     + self.catch_up():
                 q.put(ev)
             self.subs.append(q)
@@ -204,6 +229,8 @@ class Page:
         elif u.path.startswith("/chat/"):
             c = self.hub.chats.full(u.path[6:])
             self._send(r, 200 if c else 404, c or dict(error="That conversation is gone."))
+        elif u.path == "/key":
+            self._send(r, 200, dict(words=self.hub.key()))
         elif u.path == "/search":
             self._send(r, 200, self.hub.chats.search(parse_qs(u.query).get("q", [""])[0][:200]))
         else:

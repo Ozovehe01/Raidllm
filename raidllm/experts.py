@@ -14,7 +14,7 @@ expert's weights can do its work at any moment. That makes them ideal for RAID:
 Every expert's answer is rounded before it is added up, always in the same order.
 So it makes no difference to the result which computer did the work.
 """
-import hashlib, itertools, os, queue, threading, time
+import hashlib, itertools, os, queue, secrets, threading, time
 import numpy as np
 import torch
 
@@ -138,7 +138,7 @@ class Local:
 class _Ask:
     def __init__(self, who, conn, jobs, due):
         self.who, self.conn, self.jobs, self.due = who, conn, jobs, due
-        self.t0, self.out = time.monotonic(), None
+        self.t0, self.out, self.late = time.monotonic(), None, 0
 
 
 class Shared:
@@ -152,6 +152,7 @@ class Shared:
         self.open, self.ids, self.news = {}, itertools.count(1), threading.Condition()
         self.pace, self.trip, self.bad = 1e-3, {}, {}      # seconds per expert and word; per question
         self.hold, self.keep, self.order = [], [], threading.Event()
+        self.run, self.first = secrets.token_hex(4), {}    # tells our numbers from those of an earlier session
         self.closed, self.stats = False, dict(here=0, asked=0, again=0)
         for f in (self._serve, self._give, self._tidy):
             threading.Thread(target=f, daemon=True).start()
@@ -203,19 +204,19 @@ class Shared:
         conn, work = self.route(who), sum(len(jobs[i][1]) for i in idx)
         self.open[n] = a = _Ask(who, conn, idx, time.monotonic() + max(0.15, 6 * (self.trip.get(who, 1e-3) + work * self.pace)))
         a.work = work
-        conn.send(dict(t="ask", id=n, by=self.me, layer=layer, jobs=[[jobs[i][0], [at[r] for r in jobs[i][1]]] for i in idx],
+        conn.send(dict(t="ask", id=n, by=self.me, run=self.run, first=min(list(self.open)), layer=layer, jobs=[[jobs[i][0], [at[r] for r in jobs[i][1]]] for i in idx],
                        n=len(rows)), y[rows])
         self.stats["asked"] += len(idx)
         return n
 
     def work(self, layer, y, jobs):
         dealt, out, mine = self._deal(layer, jobs), [None] * len(jobs), []
-        waiting = {}
+        waiting = set()
         for p, idx in dealt.items():
             if p == self.me:
                 mine = idx
             else:
-                waiting[self._ask(p, layer, y, jobs, idx)] = idx
+                waiting.add(self._ask(p, layer, y, jobs, idx))
         if mine:
             t0, w = time.monotonic(), sum(len(jobs[i][1]) for i in mine)
             r = self.store.work(layer, y, [jobs[i] for i in mine])
@@ -223,39 +224,50 @@ class Shared:
             for i, x in zip(mine, r.split([len(jobs[i][1]) for i in mine])):
                 out[i] = x
             self.stats["here"] += len(mine)
-        while waiting:
+        while any(x is None for x in out):
             with self.news:
                 if not any(self.open[n].out is not None or self.open[n].conn.closed for n in waiting):
                     self.news.wait(max(0.001, min(0.05, min(self.open[n].due for n in waiting) - time.monotonic())))
             for n in list(waiting):
-                a = self.open[n]
-                if isinstance(a.out, torch.Tensor):
+                a, now = self.open[n], time.monotonic()
+                if isinstance(a.out, torch.Tensor):       # also from one we had given up on
                     for i, x in zip(a.jobs, a.out.split([len(jobs[i][1]) for i in a.jobs])):
                         out[i] = x
-                elif a.out is not None or a.conn.closed or time.monotonic() > a.due:
-                    if a.out is None:         # silent: leave it alone for a while
-                        self.bad[a.who] = time.monotonic() + 2
-                    else:
-                        self.ram = {k: [p for p in v if p != a.who] if k[0] == layer else v for k, v in self.ram.items()}
-                    self.stats["again"] += len(a.jobs)
-                    left = [jobs[i] for i in a.jobs]
-                    for p, idx in self._deal(layer, left, a.who).items():
-                        idx = [a.jobs[i] for i in idx]
-                        if p == self.me:
-                            r = self.store.work(layer, y, [jobs[i] for i in idx])
-                            for i, x in zip(idx, r.split([len(jobs[i][1]) for i in idx])):
-                                out[i] = x
-                        else:
-                            waiting[self._ask(p, layer, y, jobs, idx)] = idx
-                else:
+                    waiting.discard(n)
+                    del self.open[n]
                     continue
-                del waiting[n], self.open[n]
+                failed = a.out is not None or a.conn.closed
+                if not failed and now <= a.due:
+                    continue
+                if a.out is None:             # silent: leave it alone for a while
+                    self.bad[a.who] = now + 2
+                else:
+                    self.ram = {k: [p for p in v if p != a.who] if k[0] == layer else v for k, v in self.ram.items()}
+                if failed:
+                    waiting.discard(n)
+                    del self.open[n]
+                else:                         # its answer still counts, whenever it comes
+                    a.due, a.late = now + 2 * (now - a.t0), a.late + 1
+                sure = {i for m in waiting if self.open[m].due > now and m != n for i in self.open[m].jobs}
+                todo = [i for i in a.jobs if out[i] is None and i not in sure]
+                self.stats["again"] += len(todo)
+                for p, idx in self._deal(layer, [jobs[i] for i in todo], a.who).items():
+                    idx = [todo[i] for i in idx]
+                    if p == self.me:
+                        r = self.store.work(layer, y, [jobs[i] for i in idx])
+                        for i, x in zip(idx, r.split([len(jobs[i][1]) for i in idx])):
+                            out[i] = x
+                    elif failed or p != a.who or a.late % 3 == 0:     # slow is not lost: ask again rarely
+                        waiting.add(self._ask(p, layer, y, jobs, idx))
+        for n in waiting:
+            del self.open[n]
         return torch.cat(out)
 
     # ---- network threads
     def on_msg(self, msg, buf):
         t = msg["t"]
         if t == "ask":
+            self.first[msg["by"], msg["run"]] = msg["first"]
             self.asks.put((msg, buf))
         elif t == "pull":
             self.pulls.put(msg)
@@ -276,6 +288,8 @@ class Shared:
     def _serve(self):
         while (item := self.asks.get()) is not None:
             m, buf = item
+            if m["id"] < self.first[m["by"], m["run"]]:
+                continue                      # nobody waits for this one any more
             try:
                 if any((m["layer"], e) not in self.store.ram and not self.store.on_disk(m["layer"], e // STRIPE) for e, _ in m["jobs"]):
                     self.route(m["by"]).send(dict(t="did", id=m["id"], no=True))

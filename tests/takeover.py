@@ -41,7 +41,7 @@ class Pc:
         if NET: plug(min(core))
     def on(s):
         s.p = subprocess.Popen((["ip", "netns", "exec", f"{NS}n{min(s.core)}"] if NET else []) + [sys.executable, "-u", "-m", "raidllm"] + s.args, cwd=ROOT, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            env=dict(os.environ, RAIDLLM_HOME=s.home, RAIDLLM_FIND_PORT=str(FIND), RAIDLLM_LAT_MS="2" if NET else "0", NUMBA_NUM_THREADS="1", OMP_NUM_THREADS="1", **({"RAIDLLM_RAM_GB": "0.5"} if what == "small" and s.name == "Desk" else {"RAIDLLM_RAM_GB": "2.0"} if what == "short" else {})),
+            env=dict(os.environ, RAIDLLM_HOME=s.home, RAIDLLM_FIND_PORT=str(FIND), RAIDLLM_LAT_MS="2" if NET else "0", **({"RAIDLLM_MBPS": "250"} if what == "early" else {}), NUMBA_NUM_THREADS="1", OMP_NUM_THREADS="1", **({"RAIDLLM_RAM_GB": "0.5"} if what == "small" and s.name == "Desk" else {"RAIDLLM_RAM_GB": "2.0"} if what == "short" else {})),
             preexec_fn=lambda: os.sched_setaffinity(0, s.core))
         s.text, s.log = "", []; threading.Thread(target=s._read, args=(s.p,), daemon=True).start(); return s
     def _read(s, p):
@@ -62,7 +62,7 @@ def quiet(p):
     g, i = max((b[0] - a[0], i) for i, (a, b) in enumerate(zip(log, log[1:]))); return f"{g:.1f}s, between {log[i][1][-25:]!r} and {log[i + 1][1][:25]!r}"
 def step(x): print(f"{time.monotonic() - T0:5.1f}s {x}", flush=True)
 cluster = secrets.token_hex(8); pcs = {}; trusted = dict(cluster=cluster, devices={})
-pcs["Main"] = Pc("Main", ["start", "--port", str(PORT), "--wait", "3", "--model", MODEL, "--context", os.environ.get("CTX", "2048")], {0})
+pcs["Main"] = Pc("Main", ["start", "--shared", "--port", str(PORT), "--wait", "3", "--model", MODEL, "--context", os.environ.get("CTX", "2048")], {0})
 for i, n in enumerate(("Desk", "Lap")):
     id, key = secrets.token_hex(16), secrets.token_hex(32); trusted["devices"][id] = dict(name=n, key=key, since=0)
     pcs[n] = Pc(n, ["join", "--threads", "1"], {i + 1})
@@ -108,7 +108,7 @@ try:
         a = len(new.text); new.see(r"(\S+\s+){60}", 170, after=a); step("longest silence while answering: " + quiet(new)); t = time.monotonic(); new.sig(signal.SIGKILL); new, rest = leader(rest[0])
         step(f"{new.name} is main, {time.monotonic() - t:.1f}s after the second loss: " + new.see(r"Ready after[^\n]*").group())
     if what == "small": assert new is lap and "can now take over" not in desk.text; step("only the device with enough memory was chosen")
-    words = said.split()[:20]; assert " ".join(words) in " ".join(new.text.split()), "the text so far was lost"; step("the text so far is shown on the new main device")
+    plain = lambda t: " ".join(re.sub(r"\n\[(?!\d+ tokens)[^\]]*\]\n", "", t).split()); assert " ".join(plain(said).split()[:20]) in plain(new.text), "the text so far was lost"; step("the text so far is shown on the new main device")
     if what == "cut":
         time.sleep(3); cable(main, True); main.see("chat has moved to", 30); step("network back: old main saw it was outnumbered and joined the others"); main.see("can now take over", 60)
     if what == "sleep":

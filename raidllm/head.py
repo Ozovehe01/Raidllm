@@ -244,11 +244,13 @@ class Head:
     def _able(self):
         return [w for w in list(self.watch.values()) if w.able and not w.conn.closed]
 
+    def _ranked(self):
+        cap = {d.uid: d.cap for d in list(self.known.values())}
+        return sorted(self._able(), key=lambda w: (-cap.get(w.uid, 0), w.uid))
+
     def _line(self):
         """Tell everyone who comes after us, strongest first."""
-        cap = {d.uid: d.cap for d in list(self.known.values())}
-        ws = sorted(self._able(), key=lambda w: (-cap.get(w.uid, 0), w.uid))
-        order = [dict(uid=w.uid, name=w.name, addr=w.addr) for w in ws]
+        order = [dict(uid=w.uid, name=w.name, addr=w.addr) for w in self._ranked()]
         me = dict(uid=self.uid, name=self.door.name, addr=(net.my_ip(), self.port))
         for x in list(self.known.values()) + list(self.watch.values()):
             mine = order
@@ -264,23 +266,27 @@ class Head:
         """Send each follower whatever changed since last time."""
         if not self.current:
             return
+        secret, heir = self.turn.get("secret"), next(iter(self._ranked()), None)
         for w in list(self.watch.values()):
+            T, C, turn = self.T, self.ctag, self.turn
+            if secret and w is not heir:      # someone's private words: only who comes next gets them
+                T, C, turn = [], [], dict(state="idle")
             full = w.sent is None or w.sent[0] != self.version
             if full:
                 w.T, w.C = [], []
-            now = (self.version, self.gen, dict(self.turn), self.term)
-            i, j = _same(w.T, self.T), _same(w.C, self.ctag)
-            if not full and now == w.sent and i == len(w.T) == len(self.T) and j == len(w.C) == len(self.ctag):
+            now = (self.version, self.gen, dict(turn), self.term)
+            i, j = _same(w.T, T), _same(w.C, C)
+            if not full and now == w.sent and i == len(w.T) == len(T) and j == len(w.C) == len(C):
                 continue
-            m = dict(t="state", term=self.term, gen=self.gen, turn=self.turn, leader=self.uid,
-                     i=i, toks=self.T[i:], j=j, tags=self.ctag[j:])
+            m = dict(t="state", term=self.term, gen=self.gen, turn=turn, leader=self.uid,
+                     i=i, toks=T[i:], j=j, tags=C[j:])
             if full:
                 m.update(epoch=self.epoch, mid=self.mid, model=self.model, ctx=self.ctx, nid=self.nid,
                          layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms,
                                       keep_log=d.keep_log, addr=d.addr, room=d.room, dense=d.dense, size=d.size,
                                       fit=d.fit) for d in self.devs])
             w.conn.send(m)
-            w.T, w.C, w.sent = self.T[:], self.ctag[:], now
+            w.T, w.C, w.sent = T[:], C[:], now
 
     def resume(self, rep, gone=None):
         """Take over from a copy of the previous leader's state. gone: its uid, if
@@ -458,7 +464,7 @@ class Head:
     def _from_watch(self, w, msg):
         t = msg["t"]
         w.seen = time.monotonic()
-        if t in ("do", "digest", "chat"):
+        if t in ("do", "job", "digest", "chat"):
             return self.on_page(w, msg)
         if t == "want":
             c = self.current

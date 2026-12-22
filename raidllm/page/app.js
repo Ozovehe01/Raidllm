@@ -6,7 +6,7 @@ const id = () => [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toStr
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const store = { get: (k, d) => { try { return JSON.parse(localStorage['raidllm.' + k]) ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage['raidllm.' + k] = JSON.stringify(v); } catch { /* private window */ } } };
 const ICON = {
-  drop: 'M7 10l5 5 5-5', blank: '',
+  drop: 'M7 10l5 5 5-5', blank: '', lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3M12 14.5v2', people: 'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3.5 19v-1.5a4 4 0 0 1 4-4h3a4 4 0 0 1 4 4V19M15.5 5.2a3 3 0 0 1 0 5.6M17.5 13.8a4 4 0 0 1 3 3.7V19',
   plus: 'M12 5v14M5 12h14', side: 'M4 5h16v14H4zM9 5v14', dots: 'M6 12h.01M12 12h.01M18 12h.01', up: 'M12 19V5M6 11l6-6 6 6', stop: 'M7 7h10v10H7z',
   down: 'M12 5v14M6 13l6 6 6-6', clip: 'M20 11l-8.5 8.5a5 5 0 0 1-7-7L13 4a3.4 3.4 0 0 1 4.8 4.8l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4L14.5 7.5', copy: 'M9 9h10v11H9zM5 15V4h10',
   again: 'M20 11a8 8 0 1 0-2 6M20 5v6h-6', edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4', left: 'M14 6l-6 6 6 6', right: 'M10 6l6 6-6 6', close: 'M6 6l12 12M18 6L6 18', words: 'M4 7h9M4 12h16M4 17h11M17 5l3 3',
@@ -89,7 +89,7 @@ function patch(p) {
   if (p.id === 'settings') { S.settings = p.text || ''; return; }
   if (p.gone) { S.chats.delete(p.id); S.full.delete(p.id); if (S.cur === p.id) S.cur = null; return; }
   const nodes = Object.values(p.nodes || {}), c = S.chats.get(p.id) || { id: p.id, made: p.made, used: p.made };
-  for (const k of ['title', 'pin', 'leaf']) c[k] = p[k];
+  for (const k of ['title', 'pin', 'leaf', 'owner']) c[k] = p[k];
   c.used = Math.max(c.used || 0, ...nodes.map(n => n.at)); S.chats.set(p.id, c);
   const f = S.full.get(p.id);
   if (f) { Object.assign(f.nodes, p.nodes); f.leaf = p.leaf; }
@@ -232,7 +232,7 @@ function drawList() {
   const name = c => { if (hits) return 'Found'; if (c.pin) return 'Pinned'; const n = Math.round((today - day(c.used)) / 864e5); return n <= 0 ? 'Today' : n === 1 ? 'Yesterday' : n < 7 ? 'This week' : n < 31 ? 'This month' : new Date(c.used * 1000).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }); };
   for (const c of [...S.chats.values()].filter(c => !hiding.has(c.id) && (!hits || hits.has(c.id))).sort((a, b) => !!b.pin - !!a.pin || b.used - a.used)) { const g = name(c); groups.has(g) || groups.set(g, []); groups.get(g).push(c); }
   $('list').replaceChildren(...(groups.size ? [...groups].map(([g, cs]) => el('section', null, el('h2', null, g), cs.map(c => el('div', { class: 'row' + (c.id === S.cur ? ' on' : '') },
-    el('button', { class: 'chat', 'aria-current': c.id === S.cur ? 'true' : null, onclick: () => { S.peek = true; open(c.id); } }, el('span', null, c.title || 'New conversation'), hits?.get(c.id) && el('small', null, hits.get(c.id))),
+    el('button', { class: 'chat', 'aria-current': c.id === S.cur ? 'true' : null, onclick: () => { S.peek = true; open(c.id); } }, el('span', null, !c.owner && icon('people'), c.title || 'New conversation'), hits?.get(c.id) && el('small', null, hits.get(c.id))),
     btn('dots', `Options for ${c.title || 'this conversation'}`, e => chatMenu(e.currentTarget, c), { 'aria-haspopup': 'menu' })))))
   : [el('p', { class: 'none' }, hits ? 'Nothing found.' : 'Your conversations will be listed here.')]));
 }
@@ -408,6 +408,11 @@ function choices(f, n) {
 function drawAsk() { const ph = !S.on ? 'raidllm stopped on this computer' : 'Ask anything'; if ($('ask').placeholder !== ph) $('ask').placeholder = ph; }
 function drawTools() {
   const v = S.view, f = S.cur && S.full.get(S.cur), p = f ? path(f) : [], b = p.find(n => n.state === 'busy' || n.state === 'queued'), typed = $('ask').value.trim() || S.files.length;
+  const conv = S.cur && S.chats.get(S.cur), group = conv ? !conv.owner : !!S.shared;
+  once('sees', [group, !!conv], () => {
+    $('who-sees').replaceChildren(icon(group ? 'people' : 'lock'), group ? 'Group' : 'Private');
+    $('who-sees').title = group ? 'Everyone in the group can read this conversation.' : 'Only you can open what is stored of this conversation.';
+  });
   once('tools', [!!v.model?.thinks, think, taste], () => {
     $('think').hidden = !v.model?.thinks; $('think').setAttribute('aria-pressed', think); $('think').replaceChildren(icon('bulb'), 'Think first'); $('think').title = 'Reasons before answering. Better for hard questions, but slower.';
     $('taste').replaceChildren(TASTE[taste][0], icon('drop'));
@@ -417,14 +422,14 @@ function drawTools() {
   once('room', [Math.round(100 * used / ctx), est > ctx * .7], () => { $('room').textContent = est > ctx * .7 ? 'Probably too long for this model' : used > ctx * .5 ? `${Math.min(100, Math.round(100 * used / ctx))}% of its memory used` : ''; $('room').className = est > ctx * .7 ? 'bad' : ''; });
 }
 let said = null;
-function status(p) { const n = p.at(-1), t = n?.role === 'assistant' ? { done: 'Answer finished.', stopped: 'Answer stopped.', busy: 'Answering.' }[n.state] || '' : ''; if (t !== said) { said = t; $('fine').textContent = ''; $('fine').append(el('span', { class: 'hide', role: 'status' }, t), 'Runs only on your own computers. It can be wrong, so check what matters.'); } }
+function status(p) { const n = p.at(-1), t = n?.role === 'assistant' ? { done: 'Answer finished.', stopped: 'Answer stopped.', busy: 'Answering.' }[n.state] || '' : ''; if (t !== said) { said = t; $('fine').textContent = ''; $('fine').append(el('span', { class: 'hide', role: 'status' }, t), 'Runs only on the computers of your group. It can be wrong, so check what matters.'); } }
 
 function post(cid, parent, text, files) {
   const c = cid || id(), uid = id(), aid = id(), t = Date.now() / 1000; (S.sent ||= new Set()).add(c);
   bottom(true);
-  return act('send', { cid: c, parent, uid, aid, text, files: files || [], taste, think: think && !!S.view.model?.thinks }).then(ok => {
+  return act('send', { cid: c, shared: !cid && !!S.shared, parent, uid, aid, text, files: files || [], taste, think: think && !!S.view.model?.thinks }).then(ok => {
     if (!ok) return false;
-    if (!cid) { S.cur = c; store.set('cur', c); }
+    if (!cid) { S.cur = c; store.set('cur', c); S.shared = false; }
     if (!S.full.has(c)) S.full.set(c, { id: c, leaf: aid, nodes: { [uid]: { id: uid, parent, role: 'user', text, files, at: t, state: 'done' }, [aid]: { id: aid, parent: uid, role: 'assistant', text: '', at: t, state: 'queued' } } });
     draw(); setTimeout(() => bottom(true), 60); return true;
   });
@@ -516,7 +521,26 @@ setInterval(() => {
 }, 200);
 
 function chatMenu(at, c) {
-  menu(at, [['pin', c.pin ? 'Unpin' : 'Pin', () => act('pin', { cid: c.id, pin: !c.pin })], ['edit', 'Rename', () => rename(c)], ['save', 'Save as text', () => exportChat(c, false)], ['save', 'Save with all versions', () => exportChat(c, true)], ['trash', 'Delete', () => remove(c)]]);
+  menu(at, [['pin', c.pin ? 'Unpin' : 'Pin', () => act('pin', { cid: c.id, pin: !c.pin })], ['edit', 'Rename', () => rename(c)], c.owner && ['people', 'Share with the group', () => share(c)], ['save', 'Save as text', () => exportChat(c, false)], ['save', 'Save with all versions', () => exportChat(c, true)], ['trash', 'Delete', () => remove(c)]]);
+}
+async function share(c) {
+  if (!await sure('Share with the group?', `Everyone in the group will be able to read “${c.title || 'this conversation'}”, and to continue, rename or delete it. This cannot be taken back.`, 'Share')) return;
+  const to = id(); if (await act('share', { cid: c.id, nid: to })) { if (S.cur === c.id) { S.cur = to; store.set('cur', to); } toast('Shared with the group.'); if (S.chats.has(to)) open(to); }
+}
+function whoSees() {
+  const c = S.cur && S.chats.get(S.cur);
+  if (c?.owner) return share(c);
+  if (c) return toast('Everyone in the group can read this conversation. Start a new one for something private.');
+  S.shared = !S.shared; drawTools();
+}
+async function showKey() {
+  const k = await call('/key').catch(e => toast(e.message)); if (!k) return;
+  const i = el('input', { type: 'text', id: 'other', autocomplete: 'off', spellcheck: 'false' });
+  const use = async () => { if (i.value.trim() && await act('key', { words: i.value })) location.reload(); };
+  sheet('Your key', el('p', null, 'Whoever has this key can open your private conversations. Without it nobody can, and nobody can replace it. Write it down and keep it somewhere safe, in case this computer is lost.'),
+    el('p', { class: 'key' }, k.words), el('div', { class: 'end' }, el('button', { type: 'button', onclick: () => copy(k.words) }, 'Copy')),
+    el('h3', null, 'Use your key from another computer'), el('label', { for: 'other', class: 'dim' }, 'Your private conversations are then open here too.'), i,
+    el('div', { class: 'end' }, el('button', { type: 'button', class: 'main', onclick: use }, 'Use this key')));
 }
 function rename(c) {
   const i = el('input', { type: 'text', 'aria-label': 'Title', maxlength: '120' }); i.value = c.title || '';
@@ -528,7 +552,7 @@ function remove(c) {
   if (S.cur === c.id) fresh();
   const drop = () => { hiding.delete(c.id); drawn.list = null; act('drop', { cid: c.id }); };
   hiding.set(c.id, setTimeout(drop, 6000)); drawn.list = null; draw();
-  toast('Deleted on all your computers.', () => { clearTimeout(hiding.get(c.id)); hiding.delete(c.id); drawn.list = null; draw(); });
+  toast(c.owner ? 'Deleted.' : 'Deleted for everyone in the group.', () => { clearTimeout(hiding.get(c.id)); hiding.delete(c.id); drawn.list = null; draw(); });
 }
 addEventListener('pagehide', () => { for (const [cid, t] of hiding) { clearTimeout(t); fetch('/do', { method: 'POST', keepalive: true, headers: { 'X-Raidllm-Key': key, 'Content-Type': 'application/json' }, body: JSON.stringify({ do: 'drop', cid }) }); } });
 function save(name, text) { const u = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' })), a = el('a', { href: u, download: name }); a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
@@ -550,11 +574,14 @@ function speak(t) { if (speechSynthesis.speaking) return speechSynthesis.cancel(
 
 function settings() {
   const t = el('textarea', { rows: 6, id: 'rules', maxlength: '4000', placeholder: 'For example: Keep answers short. I am a student in Lagos. Use metric units.' }); t.value = S.settings;
-  sheet('Settings', el('label', { for: 'rules' }, el('strong', null, 'Instructions for every conversation')), t, el('p', { class: 'dim' }, 'The model reads this before each conversation, on all your computers.'),
+  sheet('Settings', el('label', { for: 'rules' }, el('strong', null, 'Instructions for your private conversations')), t, el('p', { class: 'dim' }, 'The model reads this before each of your private conversations. It is stored encrypted, just like them.'),
     el('div', { class: 'end' }, el('button', { type: 'button', class: 'main', onclick: () => { act('settings', { text: t.value }); dialog.close(); toast('Saved.'); } }, 'Save')),
     el('h3', null, 'Look'), el('div', { class: 'seg3', role: 'group', 'aria-label': 'Look' }, [['', 'As the system'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => el('button', { type: 'button', 'aria-pressed': String(store.get('look', '') === k), onclick: e => { store.set('look', k); look(); for (const b of e.currentTarget.parentNode.children) b.setAttribute('aria-pressed', String(b === e.currentTarget)); } }, l))),
     el('h3', null, 'Shortcuts'), el('dl', null, [['New conversation', 'Ctrl Shift O'], ['Find or do anything', 'Ctrl K'], ['Your computers', 'Ctrl .'], ['Stop the answer', 'Esc'], ['New line', 'Shift Enter']].map(([a, b]) => [el('dt', null, a), el('dd', null, b)])),
-    el('p', { class: 'dim' }, S.mine.kept === false ? 'This computer was let in only once, so it keeps conversations in memory and not on disk.' : 'Conversations are stored on each of your computers, in the folder .raidllm. Nothing is sent anywhere else.'),
+    el('h3', null, 'Who can read what'),
+    el('p', { class: 'dim' }, 'A private conversation is stored on every computer of the group, so that it survives, but encrypted: only your key opens it. The computer that leads has to see your question while it answers, and the others that compute could work out much of it with special tools. So use a group you trust, and keep real secrets out of it.'),
+    el('p', { class: 'dim' }, S.mine.kept === false ? 'This computer was let in only once, so it keeps nothing on disk, and your key is gone when raidllm stops. Write it down first if you want to read these conversations again.' : 'Everything stays in the folder .raidllm of these computers. Nothing is sent anywhere else.'),
+    el('div', { class: 'end' }, el('button', { type: 'button', onclick: showKey }, 'Show my key')),
     el('p', { class: 'dim' }, 'raidllm is made by Abdulrahman Musa and Claude. MIT License.'));
 }
 const look = () => { const k = store.get('look', ''); k ? document.documentElement.dataset.theme = k : delete document.documentElement.dataset.theme; }; look();
@@ -584,6 +611,7 @@ const side = on => { if (innerWidth <= 860) { $('app').classList.toggle('side-on
 if (!store.get('side', true)) $('app').classList.add('no-side');
 $('menu').onclick = () => side(true); $('shut').onclick = () => side(false); $('veil').onclick = () => side(false);
 $('new').onclick = fresh; $('who').onclick = settings; $('strip').onclick = () => togglePanel($('panel').hidden || $('panel').dataset.kind !== 'pc'); $('model').onclick = pickModel; $('down').onclick = () => bottom(true);
+$('who-sees').onclick = whoSees;
 $('more').onclick = e => S.cur && chatMenu(e.currentTarget, S.chats.get(S.cur));
 $('think').onclick = () => { think = !think; store.set('think', think); drawTools(); };
 $('taste').onclick = e => menu(e.currentTarget, Object.entries(TASTE).map(([k, [l, n]]) => ['blank', l, () => { taste = k; store.set('taste', k); drawTools(); }, n, k === taste]));

@@ -23,9 +23,15 @@ GUESSED = 30                                  # GB a second, for a laptop nobody
 def giant(name):
     if name in GIANTS:
         return dict(GIANTS[name], runs=False)
-    m = fetch.CATALOG[name]                   # no experts: a whole layer is one piece
+    m = fetch.CATALOG[name]
     s = m["shape"]
-    head, x = s["vocab"] * s["d"], 0.625 if m["q4"] else 2
+    head, x = s["vocab"] * s["d"], fetch.weight(m)
+    if "experts" in s:
+        rest, one = 2 * s["d"] * s["hd"] * (s["h"] + s["kvh"]) + s["d"] * s["experts"], 3 * s["d"] * s["eff"]
+        return dict(title=m["title"], L=s["L"], d=s["d"], ff=s["eff"], experts=s["experts"], used=s["pick"], common=0,
+                    total=s["L"] * (rest + s["experts"] * one) + 2 * head, active=s["L"] * (rest + s["pick"] * one) + head,
+                    lookup=0, x=x, r=x, kv=2 * s["kvh"] * s["hd"] * s["L"] * 4, runs=True)
+    # without experts a whole layer is one piece
     layer = fetch._params(m)
     return dict(title=m["title"], L=s["L"], d=s["d"], ff=0, experts=0, used=0, total=s["L"] * layer + head, active=s["L"] * layer + head,
                 lookup=0, x=x, r=x, kv=2 * s["kvh"] * s["hd"] * s["L"] * (4 if m["q4"] else 2), runs=True)
@@ -49,9 +55,14 @@ def laptops(words):
     return out
 
 
+def shared(m):
+    """How many experts of a layer every word uses, besides the chosen ones."""
+    return m.get("common", 1 if m["experts"] else 0)
+
+
 def need(m, chats, ctx):
     """Bytes of memory for the model and the conversations."""
-    e = m["L"] * (m["experts"] + 1) * 3 * m["d"] * m["ff"]
+    e = m["L"] * (m["experts"] + shared(m)) * 3 * m["d"] * m["ff"]
     return e * m["x"] + (m["total"] - e) * m["r"] + chats * ctx * m["kv"]
 
 
@@ -92,11 +103,11 @@ def place(m, group, chats, ctx):
 def pace(m, group, layers, net):
     """(words' tokens a second for one chat, for everybody together), without guessing ahead."""
     e, wait, wire = 3 * m["d"] * m["ff"] * m["x"], *WIRE[net]
-    rest = (m["active"] - m["L"] * (m["used"] + (m["experts"] > 0)) * 3 * m["d"] * m["ff"]) * m["r"] / m["L"]
+    rest = (m["active"] - m["L"] * (m["used"] + shared(m)) * 3 * m["d"] * m["ff"]) * m["r"] / m["L"]
     rnd, busy, port, one, msg, at = random.Random(0), [0] * len(group), [0] * len(group), 0, m["d"] * 2, None
     for row in layers:
         lead = row[0][0]
-        fixed = (rest + (e if m["experts"] else 0)) / group[lead].speed
+        fixed = (rest + shared(m) * e) / group[lead].speed
         slowest = 0
         for _ in range(200 if m["experts"] else 0):       # which experts a word needs is close to chance
             got = [0] * len(row)

@@ -51,10 +51,12 @@ computer. The main computer downloads the model and passes it on to the others.
 
 ### The chat page
 
-Every computer has the page, and all of them show the same conversations, live. Ask
-on one and read on another. When the main computer is lost, the page on the computer
+Every computer has the page. When the main computer is lost, the page on the computer
 beside you stays open and the answer continues in it.
 
+- **Private or for the group.** A new conversation is private: it is stored encrypted, and
+  only your key opens it. Press `Private` below the message box to make it one that
+  everyone in the group can read, live. A private one can be shared later.
 - Answers with headings, tables, code and formulas; stop, continue, answer again.
 - Edit a question or ask for another answer: old versions are kept, and you switch
   between them.
@@ -62,7 +64,7 @@ beside you stays open and the answer continues in it.
 - Add text files by button, by dropping them on the page or by pasting a long text.
 - Web pages, drawings and JavaScript written by the model run beside the chat, shut
   off from the internet, your files and the page.
-- Search, pin, rename, save, delete; instructions for every conversation; light and
+- Search, pin, rename, save, delete; instructions for your private conversations; light and
   dark; works on a small screen. `Ctrl K` finds or does anything.
 
 And what you can only do here:
@@ -103,6 +105,9 @@ On the other computers you can type:
 sleeps or loses its network instead, another computer takes over. When it is back, run
 `raidllm start` there as usual: it joins as a helper, and `/here` takes the chat back.
 
+What you type in the window is private too. Start with `raidllm start --shared` to make it
+readable for the group.
+
 `raidllm forget`, on another computer, makes it forget the main ones it knows.
 
 If a computer is not found by itself, use the address shown on the main one:
@@ -116,6 +121,10 @@ Before anybody carries a laptop anywhere, `plan` works out whether the group's l
 are enough, how many are missing, and how fast it would be:
 
 ```bash
+raidllm plan qwen3-30b-experts --laptops 4x16
+```
+
+```bash
 raidllm plan deepseek-v4.1-flash --laptops 45x16 --chats 20
 ```
 
@@ -127,15 +136,35 @@ theirs and send you the result:
 raidllm plan --measure
 ```
 
-Very large models are "mixtures of experts": they read only a few percent of themselves
-for each word. That is why slow laptops can carry them at all, and it is where to cut. One
-layer of DeepSeek V4.1 Flash takes 7.8 GB, too much for many laptops, but one of its
-experts takes 20 MB, so any laptop can hold some.
-
-**raidllm can plan these models but not run them yet.** It runs the ones in the table below.
+**raidllm can plan the DeepSeek models but not run them yet.** It runs the ones in the
+table below. "All together" is what the laptops could do if they always had enough to do;
+raidllm itself still writes one answer at a time.
 The estimate was checked against eleven real laptops running a model of 975 billion
 numbers ([Cascadia](https://arxiv.org/abs/2610.07219)): it came within 8% of their measured
 speed. It says nothing about how long the first word takes after a long question.
+
+## Models made of experts
+
+Very large models are "mixtures of experts": each layer has many small parts, the experts,
+and uses only a few of them for each word. That is why slow laptops can carry such a model
+at all, and it is where to cut. One layer of DeepSeek V4.1 Flash takes 7.8 GB, too much for
+many laptops, but one of its experts takes 20 MB, so any laptop can hold some.
+
+raidllm runs its first model of this kind, Qwen3 30B: 30 billion numbers, of which it reads
+3 billion for each word. It is cut in two ways at once:
+
+- **Layers** as before: who works on them, one after another, and remembers the
+  conversation.
+- **Experts** separately, in groups of 16. An expert remembers nothing between two words, so
+  any computer with a copy can do its work, for anybody, at any moment.
+
+Every group of experts is kept on two computers. If a computer goes silent, the others that
+have the copy do the work, at once, and new copies are made. A computer too weak for a whole
+layer still helps, by holding experts. And if the experts do not all fit in memory, the ones
+used least are read from disk: slower, but it runs, down to half of them in memory.
+
+Copying takes a while when a group first uses a model. Until every expert is on two
+computers, `/devices` and the page say who has to stay.
 
 ## Models
 
@@ -150,6 +179,7 @@ take over from any other, the main one too.
 | Qwen3 8B | 6.7 GB | 16.4 GB |
 | Qwen3 14B | 11.0 GB | 29.5 GB |
 | Qwen3 32B | 22.2 GB | 65.5 GB |
+| Qwen3 30B with experts | about 12 GB with three computers, less with more; all 17.5 GB on the main one | 17.2 GB |
 
 The download is compressed piece by piece and each piece is then deleted, so it
 never needs that much disk at once. It can be interrupted and continues later.
@@ -168,17 +198,43 @@ never needs that much disk at once. It can be interrupted and continues later.
 - Anyone on the same network can see that a main computer is running, and its name.
 - A computer that takes over is recognised because the main one introduced it. It gets
   a separate key for each of the others and never learns their own keys.
-- **Conversations are not private between paired computers.** There are no separate
-  accounts: whoever uses a paired computer sees all of them, and may change and delete
-  them. This is meant for the computers of one person, or of people who share
-  everything. Every computer you let in keeps a copy on its disk, in
-  `~/.raidllm/chats`, readable only by its user but not encrypted. Only let in
-  computers you trust. One let in with `once` keeps them in memory only.
 - Deleting a conversation deletes it on every paired computer, on those that are off as
   soon as they connect again. A computer you remove keeps what it already had.
 - The chat page needs a key that is part of the address printed in the window. Other
   web sites and other users of the computer cannot use it without that key. The page
   loads nothing from the internet, and text from the model is never treated as HTML.
+
+### Private conversations
+
+Each person has a secret key, made on their own computer. A private conversation is sealed
+for that key (X25519, HKDF, ChaCha20-Poly1305) before it is stored, on your computer too.
+The others keep copies, so that it survives losing your computer, but cannot open them.
+They can see that it exists, when it was used and roughly how long it is, not its title.
+
+- When you ask something, only the computer that leads gets the text, over the encrypted
+  connection, in memory, for that one answer. The words come back sealed with a key that
+  only you and it have. Its page and its window do not show them.
+- The one computer that would take over gets the running answer as well. If both are lost,
+  your own computer asks again and the answer goes on.
+- Settings shows your key. **Write it down.** With it another computer opens your private
+  conversations. Without it nobody can, and nobody can replace it.
+- Nobody else can change, delete or open a private conversation.
+- Conversations for the group, and all from before version 0.6, are not encrypted on disk:
+  everyone in the group can read, change and delete them.
+
+**What this cannot hide.** To answer a question, computers have to work on it. The one that
+leads has the words in memory while it answers and for up to ten minutes after, and the one
+with the first layers gets numbers that stand for single words. Even in the middle of a
+model, researchers
+[recovered 88% of the words](https://www.alphaxiv.org/abs/2503.09022) from such numbers.
+raidllm never shows or stores them, but someone who changes the program on their computer
+could read along. The memory of the running conversation is also copied to a hidden file on
+its neighbours' disks, not encrypted, and removed with the session. So this protects you from curious eyes, and from
+whoever gets hold of another member's computer or disk. It does not protect you from a
+determined member of the group. On your own computer the key lies beside the conversations,
+in `~/.raidllm`; there your login and your disk encryption have to protect them.
+Compute with people you trust, and keep real secrets for a model that fits on your own
+computer alone.
 
 ## How it survives a loss
 
@@ -195,7 +251,7 @@ conversation, the list of who holds what, and the first and last step of the mod
 Every other computer keeps a live copy of all three, so leading is a role that can
 move. When the main one goes silent the others all go through the same list in the
 same order, so they agree on the next one without a vote. They keep their layers and
-memory while doing so, and the unfinished answer continues on the new one's screen.
+memory while doing so, and the unfinished answer continues on the page of whoever asked.
 
 If the network splits, both halves may carry on. When they meet again the half with
 more computers keeps the chat, and the other joins it. Conversations are kept as trees
@@ -219,13 +275,16 @@ load, for example after a loss.
   loss in that moment still loses no text, but the conversation has to be reread.
 - It computes on the processor only, not on graphics cards.
 - Reading a long text is slower than with uncompressed weights.
+- With an expert model, a loss before the first copies are finished can leave holes. The
+  answer then waits until that computer is back.
 - Text only: no pictures, no PDFs, no search on the web. One answer is written at a
   time; other questions wait for their turn.
 - Balanced and lively answers are somewhat slower than exact ones, because the small
   model guesses the next words right less often.
 - The page remembers which words the model was unsure of, not whether it was right. A
   model can be sure and wrong.
-- Tested with SmolLM2 1.7B and Qwen3 8B, as separate processes on one Linux machine.
+- Tested with SmolLM2 1.7B, Qwen3 8B and Qwen3 30B with experts, as separate processes on
+  one Linux machine.
   Takeovers were also tested with a separate virtual network for each. The other
   models are checked against their published files but were not run. Not yet tested
   on Windows, on a Mac or over real Wi-Fi.
@@ -254,6 +313,20 @@ RAIDLLM_HOME=~/.raidllm python tests/takeover.py main
 
 ```bash
 RAIDLLM_HOME=~/.raidllm python tests/page.py lost
+```
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/page.py private
+```
+
+The tests for expert models use a small stand-in, made from SmolLM2 135M:
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/clone.py
+```
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/experts.py whole
 ```
 
 ## Credits and license

@@ -4,8 +4,10 @@ usage: RAIDLLM_HOME=... [MODEL=...] python tests/page.py SCENARIO
   talk     answers, stop, continue, versions, another word, files, search, deletion, settings
   guard    other web sites, other names, missing keys, nonsense, and powers a helper must not have
   lost     the main computer is killed mid-answer: the page on another one shows the answer finishing
+  seal     private conversations stay equal on every computer, and only their owner can open them
+  private  a private question from a helper: who can see what, on disk and on the pages, also after losses
   hold     start three computers, print their pages, and wait (to look around by hand)
-store needs no model. The others start real 'raidllm' programs."""
+store and seal need no model. The others start real 'raidllm' programs."""
 import atexit, http.client, json, os, random, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, ROOT)
 what, T0 = sys.argv[1], time.monotonic()
@@ -31,7 +33,7 @@ def store():
             x, todo = Chats(None, "x"), log + rnd.sample(log, len(log) // 3); rnd.shuffle(todo)
             for p in todo: x.merge(p)
             out.append(x.digest())
-        y = Chats(None, "y"); [y.merge(c) for f in full for c in f]; out.append(y.digest())
+        y = Chats(None, "y"); [y.merge(c) for f in full for c in f if c]; out.append(y.digest())
         assert all(o == out[0] for o in out), "the order of merging changed the result"
         assert all(not y.d[i]["nodes"] for i in y.d if y.d[i].get("gone")), "a deleted conversation kept its messages"
         for a, b in ((cs[0], cs[1]), (cs[1], cs[2]), (cs[0], cs[1]), (cs[0], cs[2])):    # the way computers do it
@@ -68,11 +70,11 @@ class Pc:
         return m
     def open(s):
         """What a browser does: listen to the events and keep the state."""
-        m = s.see(r"http://127\.0\.0\.1:(\d+)/#key=(\S+)"); s.port, s.key, s.url = int(m[1]), m[2], m[0]; s.view, s.mine, s.live, s.full = {}, {}, {}, {}
+        m = s.see(r"http://127\.0\.0\.1:(\d+)/#key=(\S+)"); s.port, s.key, s.url = int(m[1]), m[2], m[0]; s.view, s.mine, s.live, s.full, s.raw = {}, {}, {}, {}, ""
         def go():
             c = http.client.HTTPConnection("127.0.0.1", s.port); c.request("GET", "/events", headers={"X-Raidllm-Key": s.key}); r = c.getresponse()
             for l in r:
-                e = json.loads(l); t = e["t"]
+                e = json.loads(l); t = e["t"]; s.raw += l.decode()
                 if t == "hello": s.mine = e["mine"]
                 elif t == "view": s.view = e["view"]
                 elif t == "mine": s.mine = e["mine"]
@@ -88,7 +90,7 @@ class Pc:
     def do(s, do, **a):
         code, out = s.ask("/do", dict(a, do=do)); assert code == 200, (do, out)
     def send(s, text, cid=None, parent=None, **a):
-        cid, u, n = cid or new(), new(), new(); s.do("send", cid=cid, parent=parent, uid=u, aid=n, text=text, **dict(dict(taste="exact"), **a)); return cid, n
+        cid, u, n = cid or new(), new(), new(); s.do("send", cid=cid, parent=parent, uid=u, aid=n, text=text, **dict(dict(taste="exact", shared=True), **a)); return cid, n
     def node(s, cid, nid): return (s.ask("/chat/" + cid)[1].get("nodes") or {}).get(nid)
     def until(s, f, t=60, why="nothing happened"):
         end = time.monotonic() + t
@@ -114,11 +116,61 @@ def talk():
     c4, f = main.send("Summarize.", files=[dict(name="big.txt", text="word and stone " * 3000)]); n = main.done(c4, f); assert n["state"] == "failed" and "too long" in n["why"]; step("too long: " + n["why"])
     r = main.ask("/search?q=lighthouse")[1]; assert [h["id"] for h in r] == [c]; main.do("title", cid=c, title="  The\nlight "); main.do("pin", cid=c, pin=True); d = desk.until(lambda: (d := desk.ask("/chat/" + c)[1]).get("pin") and d, 5); assert d["title"] == "The light"; step("search, rename and pin")
     desk.do("drop", cid=c); main.until(lambda: main.ask("/chat/" + c)[1].get("gone"), 5); assert not main.ask("/chat/" + c)[1]["nodes"] and not main.ask("/search?q=lighthouse")[1]; files = [open(os.path.join(d, x)).read() for d, _, fs in os.walk(main.home + "/chats") for x in fs]; assert files and not any("lighthouse" in x for x in files); step("deleted on one page: gone from both, and from the disk")
-    main.do("settings", text="Always answer in exactly one word."); c5, f = main.send("What colour is the sky on a clear day?"); n = main.done(c5, f); assert len(n["text"].split()) <= 3, n["text"]; step(f"instructions are followed: {n['text']!r}"); main.do("settings", text="")
+    main.do("settings", text="Always answer in exactly one word."); c5, f = main.send("What colour is the sky on a clear day?", shared=False); n = main.done(c5, f); assert len(n["text"].split()) <= 3, n["text"]; step(f"instructions are followed: {n['text']!r}"); main.do("settings", text="")
     ids = []
     for w in ("Count to 40 in words.", "Say hello."): ids.append(main.send(w)); 
     assert main.until(lambda: ids[1][1] in main.view.get("queue", []), 5); main.do("stop", cid=ids[0][0], aid=ids[0][1]); n = main.done(*ids[1]); assert n["state"] == "done"; step("a second question waited for its turn")
     main.send("Tell me about rivers."); time.sleep(1); c7 = main.view["busy"]["cid"]; main.do("drop", cid=c7); main.until(lambda: not main.view.get("busy"), 10); assert not main.ask("/chat/" + c7)[1]["nodes"]; step("deleted while answering: stopped, and it stayed deleted")
+
+
+def private():
+    import glob, subprocess as sp
+    main, desk, lap = pcs.values(); word = "zanzibar"
+    kept = lambda p, x: [f for f in glob.glob(p.home + "/**/*", recursive=True) if "/models" not in f and os.path.isfile(f) and x.lower().encode() in open(f, "rb").read().lower()]
+    def hidden(*texts):
+        for p in pcs.values():
+            if p is not desk:
+                for x in texts: assert x not in p.raw and not kept(p, x) and x not in p.text and (p.p.poll() is not None or x not in json.dumps(p.ask("/search?q=" + word)[1])), (p.name, x, kept(p, x))
+    c, a = desk.send("Tell me one sentence about Zanzibar.", shared=False); n = desk.done(c, a); said = n["text"]; assert n["state"] == "done" and len(said) > 20 and desk.live[a] == said, n; step(f"a private question, answered by {main.name}: {said!r}")
+    lap.until(lambda: glob.glob(lap.home + f"/chats/*/{c}.json"), 5); time.sleep(.5); hidden("Zanzibar", said[:20]); assert all(p.ask("/chat/" + c)[0] == 404 for p in (main, lap)); step("the others keep a copy that contains neither question nor answer, and their pages never got them")
+    for do in ("go", "drop", "again", "title", "stop"): code, out = lap.ask("/do", dict(do=do, cid=c, aid=a, nid=new(), title="x")); assert code == 400, (do, out)
+    time.sleep(.5); assert desk.node(c, a)["text"] == said; step("someone else cannot change or delete it")
+    c, b = desk.send("Write 150 words about the markets of Zanzibar.", c, a, shared=False); desk.until(lambda: len(desk.live.get(b, "").split()) > 25); said, t = desk.live[b], time.monotonic(); main.kill()
+    lead = desk.until(lambda: next((p for p in (desk, lap) if p.mine.get("lead") and p.view.get("phase") == "chat"), None), 40); desk.until(lambda: len(desk.live.get(b, "")) > len(said) + 40, 60); step(f"main computer killed: {lead.name} leads, new words {time.monotonic() - t:.1f}s after the loss")
+    n = desk.done(c, b, "done", t=150); assert n["text"].startswith(said), n; hidden("anzibar", said[:20]); step("the private answer was finished, still hidden from the others")
+    assert lead is lap, 'the test needs the other one to lead'
+    c, d = desk.send("Write 100 words about boats of Zanzibar.", c, b, shared=False); desk.until(lambda: len(desk.live.get(d, "").split()) > 25); lap.kill(); desk.until(lambda: desk.mine.get("lead") and desk.view.get("phase") == "chat", 40); n = desk.done(c, d, "done", t=150); step("then that one was killed too: the owner's own computer finished the next answer")
+    main.text = ""; main.on(); main.open(); main.until(lambda: main.mine.get("away") is False and main.view.get("phase") == "chat", 60); time.sleep(1.5); hidden("anzibar", said[:20]); step("the old main computer came back and got only the sealed copy")
+    code, k = desk.ask("/key"); words = k["words"]; assert code == 200 and main.ask("/do", dict(do="key", words=words[:-2] + "AA"))[0] == 400; main.do("key", words=words.lower()); assert main.node(c, b)["text"].startswith(said); step("with the key from paper another computer of the same person opens it")
+    x = new(); desk.do("share", cid=c, nid=x); p = lap if lap.p.poll() is None else main; assert p.until(lambda: p.node(x, b), 5)["text"].startswith(said); p.until(lambda: not glob.glob(p.home + f"/chats/*/{c}.json") or '"gone": "' in open(glob.glob(p.home + f"/chats/*/{c}.json")[0]).read(), 5); step("shared on purpose: now everyone can read a copy, and the private one is gone")
+    if any("Traceback" in p.text for p in pcs.values()): raise SystemExit("something crashed: " + "".join(p.text[-1500:] for p in pcs.values()))
+
+
+def seal():
+    from raidllm.chats import Chats
+    from raidllm.private import Person, seal as shut
+    rnd = random.Random(3)
+    for trial in range(40):
+        me, twin = Person(), Person(); twin.add(me.words()); log = []
+        cs = [Chats(None, "a", me), Chats(None, "b", twin), Chats(None, "c")]; ids = [new(), new()]
+        for c in cs: c.on_change = lambda p: log.append(json.loads(json.dumps(p)))
+        for i in ids: cs[0].begin(i); [c.merge(cs[0].raw(i)) for c in cs[1:]]
+        for _ in range(20):
+            c, cid = rnd.choice(cs[:2]), rnd.choice(ids); nodes = list(c.look(cid)["nodes"].values()); r = rnd.random()
+            if r < .5: c.put(cid, dict(id=new(), parent=None, role="user", text="secret " + new(), at=rnd.random(), state="done", v=0))
+            elif r < .8 and nodes: n = dict(rnd.choice(nodes)); n.update(state=rnd.choice(["busy", "stopped", "done"]), text=n["text"] + " more", v=n["v"] + rnd.randrange(2)); c.put(cid, n)
+            elif r < .97: c.set(cid, title="secret title", pin=rnd.random() < .5)
+            else: c.set(cid, gone=True)
+        assert "secret" not in json.dumps(log); out = []
+        for _ in range(3):
+            x, todo = Chats(None, "x", rnd.choice([me, twin])), log + rnd.sample(log, len(log) // 3); rnd.shuffle(todo); [x.merge(p) for p in todo]; out.append((x.digest(), json.dumps(sorted([sorted(x.look(i).items(), key=str) for i in ids], key=str), sort_keys=True)))
+        assert all(o == out[0] for o in out); assert not cs[2].list() and cs[2].node(ids[0], "x") is None and cs[2].full(ids[1]) is None
+    step("40 times: sealed copies became equal in any order; both computers of the owner read them, a third one nothing")
+    me, a, b = Person(), None, None; a, b = Chats(None, "a", me), Chats(None, "b"); cid, nid = new(), new(); a.begin(cid); a.put(cid, dict(id=nid, parent=None, role="user", text="hello", at=1, state="done", v=0)); b.merge(a.raw(cid)); raw = b.raw(cid)
+    assert not b.merge(dict(raw, gone="0" * 64)) and not b.merge(dict(raw, gone=True)) and not b.d[cid].get("gone"); assert b.merge(dict(id=cid, nodes={new(): dict(raw["nodes"][nid])})) is None and not b.merge(dict(raw, owner="0" * 64)); assert b.set(cid, gone=True) is None; step("nobody else can delete it, take it over, or slip in an open message")
+    n = dict(raw["nodes"][nid], v=1); a.merge(dict(raw, nodes={nid: n})); assert a.node(cid, nid) is None; box = raw["nodes"][nid]["box"]; assert me.open(raw["owner"], box[:-8] + ("AAAAAAA=" if box[-8:] != "AAAAAAA=" else "BBBBBBB="), Chats._about(cid, raw["nodes"][nid])) is None; step("a changed or moved message does not open")
+    p = Person(); w = p.words(); assert Person().add(w) and Person().add(w.lower().replace(" ", "-")); bad = w[:6] + ("A" if w[6] != "A" else "B") + w[7:]; assert not Person().add(bad) and not Person().add("hello") and not Person().add(""); q = Person(); old = q.id; q.add(w); assert q.id == p.id and old in q.by; step("the key survives paper; typing mistakes are noticed; older keys keep working")
+    assert len(shut(p.id, "a", "x")) == len(shut(p.id, "a" * 200, "x")); step("short and longer texts look the same size")
 
 
 def guard():
@@ -158,7 +210,7 @@ def lost():
     if any("Traceback" in p.text for p in pcs.values()): raise SystemExit("something crashed: " + "".join(p.text[-1500:] for p in pcs.values()))
 
 
-if what == "store": store(); step("PASSED"); raise SystemExit
+if what in ("store", "seal"): globals()[what](); step("PASSED"); raise SystemExit
 MODELS, BASE = os.path.join(os.environ["RAIDLLM_HOME"], "models"), tempfile.mkdtemp(prefix="raidllm-test-"); PORT = random.randrange(20000, 40000)
 cluster, pcs, trusted = secrets.token_hex(8), {}, {}
 signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped from outside"))
@@ -170,7 +222,9 @@ def end():
     shutil.rmtree(BASE, ignore_errors=True)
 pcs["Main"] = Pc("Main", ["start", "--port", str(PORT), "--wait", "3", "--model", os.environ.get("MODEL", "smollm2-1.7b"), "--context", "2048"], {0})
 for i, n in enumerate(("Desk", "Lap")):
-    id, key = secrets.token_hex(16), secrets.token_hex(32); trusted[id] = dict(name=n, key=key, since=0); pcs[n] = Pc(n, ["join", "--threads", "1"], {i + 1})
+    id, key = secrets.token_hex(16), secrets.token_hex(32)
+    if what == "private": id = "f0"[i] + id[1:]      # with equal room the lower number leads next: not the one who asks
+    trusted[id] = dict(name=n, key=key, since=0); pcs[n] = Pc(n, ["join", "--threads", "1"], {i + 1})
     json.dump({cluster: dict(id=id, key=key, name=n, main="Main", cluster=cluster, once=False, addr=["127.0.0.1", PORT])}, open(pcs[n].home + "/known.json", "w"))
 json.dump(dict(cluster=cluster, devices=trusted), open(pcs["Main"].home + "/trusted.json", "w"))
 for p in pcs.values(): p.on()

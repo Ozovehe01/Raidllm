@@ -20,6 +20,7 @@ def main():
     s.add_argument("--wait", type=int, default=0, metavar="N", help="continue by itself once N devices are here")
     s.add_argument("--timeout", type=float, default=1.0, help="seconds of silence before a device counts as gone")
     s.add_argument("--context", type=int, default=4096)
+    s.add_argument("--shared", action="store_true", help="what you type in this window is for everyone in the group to see")
     j = sp.add_parser("join", help="add this device to a cluster")
     j.add_argument("address", nargs="?", help="only needed if the main device is not found by itself")
     j.add_argument("--code", help="the 6 digits shown on the main device (asked for if left out)")
@@ -140,8 +141,9 @@ class Node:
 
     def __init__(self, o, name, me, threads, trusted=None, local=None, pairing=None, port=0, keep=True):
         import torch
-        from . import chats, fetch, q4, web
+        from . import chats, fetch, pair, private, q4, web
         from .succession import Door, Standby
+        from .talk import Desk
         mine = max(1, cores() // 2)
         torch.set_num_threads(mine)
         q4.warmup(mine)
@@ -151,11 +153,63 @@ class Node:
         self.door = Door(me.uid, name, me.cluster, port, trusted, local, pairing,
                          on_bad=lambda ip: self.ui.notes.put(f"Refused a device at {ip} that is not paired."))
         self.standby = Standby(me, self.door, self.run, say=self.ui.notes.put)
-        self.chats = chats.Chats(os.path.join(fetch.HOME, "chats", me.cluster) if keep else None, me.uid)
+        self.chats = chats.Chats(os.path.join(fetch.HOME, "chats", me.cluster) if keep else None, me.uid,
+                                 private.Person(lambda: pair.load("person.json", None), lambda d: pair.save("person.json", d)) if keep else None)
+        for cid, nid in self.chats.waiting("queued", "busy", owned=True):   # from an earlier session
+            self.chats.put(cid, dict(self.chats.node(cid, nid), state="stopped"))
+        self.lead, self.waits, self.deaf = None, {}, threading.local()
+        self.desk = Desk(self.chats, lambda: (self.hub.view.get("model") or {}).get("name"), self.give, self.halt)
         self.hub = web.Hub(self.chats, uid=me.uid, name=name, lead=False, kept=keep)
         self.ui.on_note = lambda text: self.hub.set_mine(note=dict(at=time.time(), text=text))
         self.standby.on_page = self.page_news
+        self.hub.key = self.chats.person.words
         self.page = web.Page(self.hub)
+
+    # ---- private conversations: ours are changed here, and lent out for each answer
+    def give(self, cid, nid):
+        """Lend one question to whoever leads. If that fails, mind() tries again."""
+        j, conn, self.waits[nid] = self.desk.job(cid, nid), self.standby.conn, time.monotonic()
+        if self.leading and self.lead:
+            self.lead.job(j)
+        elif conn and not conn.closed:
+            conn.send(j)
+
+    def halt(self, cid, nid):
+        conn = self.standby.conn
+        nid = nid or (self.hub.view.get("busy") or {}).get("nid")
+        if self.leading and self.lead:
+            self.lead._quiet(cid, nid)
+        elif nid and conn and not conn.closed:
+            conn.send(dict(t="do", a=dict(do="stop", cid=cid, aid=nid)))
+
+    def mind(self):
+        """See that every private question of ours is with whoever leads now. One that was
+        lost together with a leader is asked again, with the words it already had."""
+        v = self.hub.view
+        if v.get("phase") != "chat" or not self.leading and (not (c := self.standby.conn) or c.closed):
+            return
+        there, now = {(v.get("busy") or {}).get("nid"), *v.get("queue", [])}, time.monotonic()
+        for cid, nid in self.chats.waiting("queued", "busy", owned=True):
+            if nid in there:
+                self.waits[nid] = now
+            elif now - self.waits.setdefault(nid, now) > 2:
+                n = self.chats.node(cid, nid)
+                if n["state"] == "busy":
+                    self.chats.put(cid, dict(n, state="queued", v=n["v"] + 1))
+                self.give(cid, nid)
+
+    def private(self, a):
+        """Handle a request about a private conversation; None if it is about a shared one."""
+        if a.get("do") == "key":
+            if not self.chats.person.add(a["words"]):
+                return dict(error="That key is not complete, or has a typing mistake.")
+            self.chats.seen.clear()
+            return {}
+        if not self.desk.takes(a):
+            return None
+        if a.get("do") in ("send", "again", "branch", "go") and self.hub.view.get("phase") not in ("chat", "memory", "takeover"):
+            return dict(error="No main computer is connected right now. Try again in a moment.")
+        return self.desk.act(a)
 
     def page_news(self, conn, msg):
         """Following: what the leader sends for the page and the stored conversations."""
@@ -167,7 +221,11 @@ class Node:
         elif t == "page":
             self.hub.heard(msg["ev"])
         elif t == "chat":
-            self.chats.merge(msg["chat"])
+            self.deaf.on = True               # no need to send this back
+            try:
+                self.chats.merge(msg["chat"])
+            finally:
+                self.deaf.on = False
         elif t == "digest":
             for c in self.chats.differing(msg["d"]):
                 conn.send(dict(t="chat", chat=c))
@@ -181,9 +239,17 @@ class Node:
     def follow_page(self, name=None, **kw):
         """Requests from our own page go to the leader."""
         from .talk import Talk
-        self.hub.far = None
+
+        def up(msg):
+            conn = self.standby.conn
+            if msg["t"] == "chat" and not getattr(self.deaf, "on", False) and conn and not conn.closed:
+                conn.send(msg)
+        self.hub.far = up
 
         def act(a):
+            done = self.private(a)
+            if done is not None:
+                return done
             do, end = a.get("do"), time.monotonic() + 8
             if do in ("send", "again", "branch"):
                 self.unheard()
@@ -309,6 +375,7 @@ def follow(node, find, remember, to=None):
         while not sb.left:
             line = ui.poll()
             remember()
+            node.mind()
             if able and not sb.able:
                 able = False
                 node.hub.set_mine(able=False)
@@ -507,6 +574,7 @@ def lead(node, h, role=None):
         o.model, o.begin = name, True
     talk = Talk(h, node.chats, hub, switch, was)
     talk.tick = h.tick = lambda: ui.poll("\n", lines=False)
+    node.lead = talk
     st = dict(phase="takeover" if role else "gather", work=None, problem=None, short=0.0)
 
     def news(text, **kw):
@@ -519,16 +587,18 @@ def lead(node, h, role=None):
                 bad = talk.act(msg["a"], far=True).get("error")
                 if bad:
                     h.tell(dict(t="page", ev=dict(t="note", text=bad)), w)
+            elif msg["t"] == "job":
+                talk.job(msg)
             elif msg["t"] == "chat":
                 c = node.chats.merge(msg["chat"]) or {}
                 for k, n in c.get("nodes", {}).items():
-                    if n["state"] == "queued":        # asked there while the lead moved here
+                    if n["state"] == "queued" and "owner" not in c:        # asked there while the lead moved here
                         talk.jobs.append((c["id"], k))
             else:                             # just connected: make both copies equal
                 for c in node.chats.differing(msg["d"]):
                     h.tell(dict(t="chat", chat=c), w)
                 h.tell(dict(t="digest", d=node.chats.digest()), w)
-                for ev in hub.catch_up():
+                for ev in hub.catch_up(far=True):
                     h.tell(dict(t="page", ev=ev), w)
         except (KeyError, TypeError, ValueError, AttributeError):
             pass                              # nonsense from another device changes nothing
@@ -542,7 +612,8 @@ def lead(node, h, role=None):
                 return dict(error="Only the original main computer can remove devices.")
             ui.calls.put(lambda: h.remove(str(a["name"])))
         elif do != "here":
-            return talk.act(a)
+            done = node.private(a)
+            return talk.act(a) if done is None else done
         return {}
     h.on_page, hub.far, hub.act = on_page, h.tell, act
     screen = Screen(h, node, talk, st)
@@ -733,8 +804,12 @@ def lead(node, h, role=None):
         news(f"{role['was']} left. {name} took over in {secs:.1f}s{kept}." if role["gone"] else
              f"The chat moved from {role['was']} to {name}.")
         screen.event = dict(kind="lead", who=role["was"], to=name, at=time.time())
-        busy = turn["state"] == "busy" and node.chats.node(turn.get("cid"), turn.get("nid"))
-        recall(tok, [] if turn["state"] == "new" else ids, busy, fetch.CATALOG[h.model]["prefix"])
+        ours = not turn.get("cid") or node.chats.mine(turn["cid"])
+        busy = turn["state"] == "busy" and (turn.get("lent") or node.chats.node(turn.get("cid"), turn.get("nid")))
+        if ours:
+            recall(tok, [] if turn["state"] == "new" else ids, busy, fetch.CATALOG[h.model]["prefix"])
+        else:
+            say("Someone's private conversation goes on. It is not shown here.")
         talk.leftovers(turn)
         for a in node.unheard():              # our own page asked while nobody led
             talk.act(a)
@@ -744,8 +819,8 @@ def lead(node, h, role=None):
             def note():
                 talk.mark(kind="lead" if role["gone"] else "move", who=role["was"], to=name, secs=round(secs, 1),
                           kept=last.get("from_mirror", 0), of=last.get("tokens", 0))
-            do(turn["cid"], turn["nid"], True, (ids[:turn["start"]], ids[turn["start"]:]), note)
-        return turn.get("cid")
+            do(turn["cid"], turn["nid"], ours, (ids[:turn["start"]], ids[turn["start"]:]), note)
+        return turn.get("cid") if ours else None
 
     def do(cid, nid, aloud, past=None, note=lambda: None):
         """Make one answer; aloud: also show it in this window."""
@@ -798,6 +873,7 @@ def lead(node, h, role=None):
 
         def each():
             h.idle()                          # stay healthy while you think
+            talk.rest()
             return talk.jobs or o.model
         while True:
             try:
@@ -823,11 +899,11 @@ def lead(node, h, role=None):
                 elif line.strip().startswith("/"):
                     say("Commands: /model  /devices  /new  /code  /remove NAME  /quit")
                 else:
-                    typed = typed if typed and not (node.chats.d.get(typed) or dict(gone=1)).get("gone") else secrets.token_hex(8)
+                    typed = typed if typed and not (node.chats.look(typed) or dict(gone=1)).get("gone") else secrets.token_hex(8)
                     aid = secrets.token_hex(8)
                     mine.add(aid)
-                    talk.act(dict(do="send", cid=typed, parent=(node.chats.d.get(typed) or {}).get("leaf"),
-                                  uid=secrets.token_hex(8), aid=aid, text=line, taste="exact"))
+                    act(dict(do="send", cid=typed, parent=(node.chats.look(typed) or {}).get("leaf"), shared=getattr(o, "shared", False),
+                             uid=secrets.token_hex(8), aid=aid, text=line, taste="exact"))
             except Switch:
                 talk.tok, prompt = set_up(), True
     except Moved as e:
@@ -841,7 +917,7 @@ def lead(node, h, role=None):
         h.close()
         raise
     finally:
-        h.stop = True
+        h.stop, node.lead = True, None
         ui.tick, ui.on_note = lambda: None, lambda text: node.hub.set_mine(note=dict(at=time.time(), text=text))
         if beacon:
             beacon.close()
@@ -912,6 +988,7 @@ class Screen:
         self.due = time.monotonic() + 0.2
         h, node, ui = self.h, self.node, self.node.ui
         node.hub.set_view(self.view())
+        node.mind()
         left = ui.now and max(0, round(ui.now["end"] - time.monotonic(), -1))
         t = node.door.trusted
         node.hub.set_mine(lead=True, away=False, able=True, original=h.original,

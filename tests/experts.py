@@ -1,6 +1,7 @@
 """An expert model over several devices, each with a disk of its own that starts empty.
 usage: RAIDLLM_HOME=... python tests/experts.py SCENARIO     (makes its small model itself)
   sums     the expert layer against plain arithmetic, and against itself with others helping
+  slow     helpers that answer late, lose a question or are swamped: the work still gets done
   whole    everything fits next to its layer; a device is killed mid-answer
   sliced   layers do not fit: experts are spread; the largest holder is killed mid-answer
   helper   a device that only holds experts is killed mid-answer: no pause, no repair
@@ -64,8 +65,72 @@ def sums():
     print("  300 random groups: every expert on two computers, nobody over their limit")
 
 
-if what == "sums":
-    sums()
+def slow():
+    """Three pools in this process. The one that asks has no experts at all."""
+    import queue, threading
+    from raidllm import experts, fetch
+    from raidllm.model import Config
+    p, empty = fetch.folder(NAME), tempfile.mkdtemp()
+    c, pools, L = Config(p), {}, 5
+    torch.manual_seed(1)
+    y, jobs = torch.randn(9, c.d).to(experts.DT), [(e, [e % 9, (e + 4) % 9]) for e in range(0, c.experts, 3)]
+    want = experts.Store(p, c).work(L, y, jobs)
+
+    class Wire:
+        closed = False
+
+        def __init__(self, to):
+            self.to, self.q, self.lose = to, queue.Queue(), 0
+            threading.Thread(target=self.go, daemon=True).start()
+
+        def go(self):
+            while True:
+                m, b = self.q.get()
+                pools[self.to].on_msg(m, b)
+
+        def send(self, m, x=None):
+            if m["t"] == "ask" and self.lose:
+                self.lose -= 1
+            else:
+                self.q.put((m, None if x is None else experts.net.pack(x)))
+    wires = {i: Wire(i) for i in (1, 2, 3)}
+    for i in wires:
+        s = experts.Store(p if i > 1 else empty, c)
+        s.path = p if i > 1 else empty
+        pools[i] = experts.Shared(s, i, wires.get, lambda m: None, {})
+    delay = {2: 0.0, 3: 0.0}
+    for i in (2, 3):
+        real = pools[i].store.work
+        pools[i].store.work = lambda *a, i=i, real=real: (time.sleep(delay[i]), real(*a))[1]
+
+    def go(name, who, limit, **d):
+        delay.update({int(k[1]): v for k, v in d.items()})
+        pools[1].disk = pools[1].ram = {(L, s): who for s in range(experts.stripes(c.experts))}
+        pools[1].bad.clear()
+        got, t = [], time.monotonic()
+        threading.Thread(target=lambda: got.append(pools[1].work(L, y, jobs)), daemon=True).start()
+        while not got and time.monotonic() - t < 25:
+            time.sleep(.01)
+        assert got, f"{name}: never finished"
+        assert torch.equal(got[0], want), name
+        t = time.monotonic() - t
+        print(f"  {name}: {t:.2f}s")
+        assert t < limit, name
+    go("everyone quick", [2, 3], 2)
+    go("the only holder needs 0.7 s", [2], 3, _2=0.7)
+    go("and again, now that this is known", [2], 2)
+    go("one is slow, the other quick", [2, 3], 1.6, _2=3, _3=0)
+    time.sleep(3)
+    wires[3].lose = 1
+    go("a question gets lost", [3], 4)
+    for _ in range(30):                       # questions that nobody waits for any more
+        pools[1]._ask(2, L, y, jobs, [0])
+    pools[1].open.clear()
+    go("a helper with 30 old questions in its queue", [2], 4, _2=0.5)
+
+
+if what in ("sums", "slow"):
+    globals()[what]()
     print(f"PASSED in {time.monotonic() - T00:.0f}s")
     sys.exit()
 

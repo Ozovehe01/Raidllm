@@ -91,6 +91,8 @@ math{font-size:1.1em}.formula{padding:4px 0}math .b{font-weight:700}math .boxed{
 #files:not(:empty){padding:4px 4px 8px}#ask{display:block;width:100%;border:0;outline:0!important;background:none;resize:none;padding:8px 10px;min-height:42px;max-height:40vh}#ask::placeholder{color:var(--plugdim);opacity:1}
 .tools{display:flex;align-items:center;gap:2px}.tools>button:not(.icon){font-size:14px;display:inline-flex;gap:6px;align-items:center;color:var(--plugdim);padding:6px 10px;white-space:nowrap}.tools .i{width:18px}#form #think[aria-pressed=true]{background:var(--plugink);color:#17181a}
 #room{flex:1;text-align:right;font-size:13px;color:var(--plugdim);padding-right:8px}#room.bad{color:#ffb3aa}#form #send{background:var(--plugink);color:#17181a;width:46px}#form #send:disabled{background:var(--plug2);color:var(--plugdim);opacity:1}#send[aria-label=Stop] path{fill:currentColor}
+.row .chat .i{width:15px;height:15px;margin-right:6px;vertical-align:-2px;color:var(--dim)}
+.key{font-family:'Atkinson Mono',ui-monospace,monospace;font-size:17px;line-height:1.75;letter-spacing:.02em;border:1px solid var(--line);border-radius:3px;padding:12px 14px;user-select:all}
 #fine{text-align:center;font-size:13px;color:var(--dim);margin:13px 16px 9px}
 #down{position:absolute;bottom:160px;left:50%;translate:-50%;background:var(--ink);color:var(--bg);z-index:2}#down:hover{background:var(--ink)}
 

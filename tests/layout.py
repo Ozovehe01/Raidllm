@@ -3,7 +3,7 @@ import os, random, sys
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 from raidllm.head import NoRoom, Head, arrange, fits, heirs, plan, weak, _As
 class D:
-    def __init__(s, id, cap, ms): s.id, s.cap, s.ms, s.lo, s.hi = id, cap, ms, 0, 0
+    def __init__(s, id, cap, ms): s.id, s.cap, s.ms, s.lo, s.hi, s.fit = id, cap, ms, 0, 0, None
     n = property(lambda s: s.hi - s.lo)
 random.seed(1); before = after = full = tested = joins = 0
 for _ in range(1500):
