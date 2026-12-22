@@ -1,0 +1,21 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "raidllm"
+version = "0.3.0"
+description = "Run one language model across your own devices, and survive losing one mid-answer."
+readme = "README.md"
+requires-python = ">=3.10"
+dependencies = ["torch>=2.4", "numpy", "tokenizers>=0.20", "cryptography>=42", "psutil",
+                "numba>=0.60", "llvmlite", "safetensors>=0.4", "spake2>=0.9"]
+
+[project.scripts]
+raidllm = "raidllm.__main__:main"
+
+[tool.setuptools]
+packages = ["raidllm"]
+
+[tool.setuptools.package-data]
+raidllm = ["catalog.json"]

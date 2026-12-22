@@ -1,0 +1,102 @@
+"""End-to-end scenarios. Every device is a separate, paired 'raidllm join' process
+with its own home folder. MODEL picks the model (it must be downloaded already).
+usage: RAIDLLM_HOME=... [MODEL=qwen3-8b] python tests/cluster.py SCENARIO
+  freeze   a device goes silent mid-answer, wakes, and rejoins by itself
+  kill     a device is killed mid-answer
+  end      the last device in the chain is killed; work is then moved to rebalance
+  relay    same as kill, with every device-to-device connection blocked
+  two      two of three devices vanish at once
+  memory   too few devices remain; one returns and the answer continues
+  speed    tokens per second by mode"""
+import json, os, random, signal, subprocess, sys, tempfile, time
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(0, ROOT)
+T00 = time.monotonic(); what, FIND = sys.argv[1], random.randrange(20000, 30000)
+MODELS, BASE = os.path.join(os.environ["RAIDLLM_HOME"], "models"), tempfile.mkdtemp(prefix="raidllm-test-")
+def home(name):
+    d = os.path.join(BASE, name)
+    if not os.path.isdir(d):
+        os.makedirs(d); os.symlink(MODELS, os.path.join(d, "models"))
+    return d
+os.environ.update(RAIDLLM_HOME=home("main"), RAIDLLM_FIND_PORT=str(FIND), **({"RAIDLLM_NO_DIRECT": "1"} if what == "relay" else {}))
+os.sched_setaffinity(0, {0})
+import torch
+torch.set_num_threads(1)
+from tokenizers import Tokenizer
+from raidllm import fetch, pair, q4
+from raidllm.head import Head
+MODEL = os.environ.get("MODEL", "smollm2-1.7b")
+q4.warmup(1)
+tok = Tokenizer.from_file(fetch.folder(MODEL) + "/tokenizer.json").compile()
+trusted = pair.Trusted()
+h = Head(trusted, ctx=1536, say=lambda s: print("  note:", s, flush=True))
+beacon = pair.announce(h.port, FIND, dict(name="Main", cluster=trusted.d["cluster"]))
+T0 = time.monotonic(); h.use(MODEL); print(f"main loaded {MODEL} in {time.monotonic() - T0:.1f}s", flush=True)
+procs = {}
+
+def device(name, core, **env):
+    id, key, _ = trusted.add(name)            # pairing itself is covered by netcheck.py
+    d, c = home(name), trusted.d["cluster"]
+    json.dump({c: dict(id=id, key=key, name=name, main="Main", cluster=c, once=False, addr=["127.0.0.1", 9])}, open(d + "/known.json", "w"))
+    procs[name] = subprocess.Popen([sys.executable, "-m", "raidllm", "join", "--threads", "1"], cwd=ROOT,
+        env=dict(os.environ, RAIDLLM_HOME=d, NUMBA_NUM_THREADS="1", **env), preexec_fn=lambda: os.sched_setaffinity(0, {core}),
+        stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
+
+def gather(n):
+    end = time.monotonic() + 90
+    while len(h.spares) < n:
+        h._collect(); time.sleep(.02)
+        assert time.monotonic() < end, "devices did not arrive"
+
+def layout(): return [(d.name, d.lo, d.hi) for d in h.devs]
+def rnd(e): return {k: round(v, 2) if isinstance(v, float) else v for k, v in e.items()}
+def prompt(q, pad=0): return tok.encode("<|im_start|>user\n" + "The market opens at dawn. " * pad + q + "<|im_end|>\n<|im_start|>assistant\n" + fetch.CATALOG[MODEL]["prefix"]).ids
+
+try:
+    cap = {"RAIDLLM_RAM_GB": "1.75"} if what == "memory" else {}
+    for i, n in enumerate("ABC"): device(n, i + 1, **cap)
+    gather(3); print(f"3 devices ready after {time.monotonic() - T0:.1f}s:", [(d.name, round(d.ms, 1), d.cap) for d in h.spares], flush=True)
+    h.begin(); print("layout", layout(), "direct", [d.direct for d in h.devs], flush=True)
+    ids = prompt("Write an essay about markets.", 40)
+    if what == "speed":
+        for mode, k in (("plain", 0), ("sync", 4), ("pipe", 3)):
+            n = s = 0
+            for q in ("Write a short email asking a landlord to fix a leaking roof.", "Describe how vaccines train the immune system.",
+                      "Write an SQL query that lists the five customers with the highest total orders, and explain it."):
+                o = h.generate(prompt(q), 40, mode=mode, k=k, eos=-1); n += len(o); s += h.t_end - h.t_start
+            print(json.dumps(dict(mode=mode, tok_s=round(n / s, 2))), flush=True)
+    else:
+        N, st = 24, {}
+        ref = h.generate(ids, N, mode="plain", eos=-1); base = list(h.ctag)
+        h.T, h.ctag = [], []
+        victims = [h.devs[1].name] if what in ("freeze", "kill", "relay") else [h.devs[0].name, h.devs[1].name] if what == "two" else [h.devs[2].name]
+        n0 = len(ids)
+        def hook(h):
+            n = len(h.T) - len(ids)
+            if n >= 6 and "t" not in st and not h.flight:
+                st["hash"] = h.kv_hashes(n0); st["t"] = time.monotonic()
+                for v in victims:
+                    os.kill(procs[v].pid, signal.SIGSTOP if what == "freeze" else signal.SIGKILL)
+                if what == "memory":
+                    device("D", 3)
+            if what == "freeze" and h.events and "woke" not in st:
+                st["woke"] = time.monotonic(); os.kill(procs[victims[0]].pid, signal.SIGCONT)
+        out = h.generate(ids, N, mode="plain", eos=-1, hook=hook)
+        gaps = [b - a for a, b in zip(h.stamps, h.stamps[1:])]
+        print(json.dumps(dict(scenario=what, same_output=out == ref, longest_pause=round(max(gaps), 2), layout=layout())), flush=True)
+        for e in h.events: print("  event", json.dumps(rnd(e)), flush=True)
+        print("  memory bit-exact:", h.kv_hashes(n0) == st["hash"], flush=True)
+        if what == "end":
+            end = time.monotonic() + 30
+            while not any(e["kind"] == "shift" for e in h.events) and time.monotonic() < end: h.idle(); time.sleep(.02)
+            print("  rebalanced to", layout(), "memory bit-exact:", h.kv_hashes(n0) == st["hash"], flush=True)
+        if what == "freeze":
+            end = time.monotonic() + 40
+            while len(h.devs) < 3 and time.monotonic() < end: h.idle(); time.sleep(.02)
+            print("  back to", layout(), f"{time.monotonic() - st['woke']:.1f}s after waking; memory bit-exact:", h.kv_hashes(n0) == st["hash"], flush=True)
+        o = h.generate(prompt("What is the capital of Nigeria?"), 12)
+        print("  next question:", repr(tok.decode(o)), flush=True)
+finally:
+    h.close()
+    for p in procs.values(): p.kill()
+    print(f"  whole test took {time.monotonic() - T00:.0f}s", flush=True); import shutil; shutil.rmtree(BASE, ignore_errors=True)

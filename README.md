@@ -1,1 +1,130 @@
-# Raidllm
+# raidllm
+
+Run one language model across your own computers. Their memory is combined, so a
+model too big for any one of them can run on all of them together. If one of them
+disappears in the middle of an answer, the others carry on from the same word.
+
+## Set up
+
+On **every** computer (Python 3.10 or newer):
+
+```bash
+pip install raidllm-0.3.0-py3-none-any.whl
+```
+
+On Linux without an NVIDIA card, this first avoids a very large download:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cpu
+```
+
+## Use
+
+On the main computer, the one you will type on:
+
+```bash
+raidllm start
+```
+
+On each other computer, on the same network:
+
+```bash
+raidllm join
+```
+
+It finds the main computer by itself and asks for the 6-digit code shown there.
+Then the main computer asks you to allow it:
+
+- `y` lets it in and remembers it. Next time it connects without a code.
+- `once` lets it in until the main computer stops.
+- `n` refuses.
+
+When every computer is listed, press Enter on the main one and choose a model from
+the menu. The menu is worked out from the memory that is really free, and says
+which models fit, roughly how fast they will be, and which would survive losing a
+computer. The main computer downloads the model and passes it on to the others.
+
+While chatting:
+
+| Command | What it does |
+|---|---|
+| `/model` | choose another model |
+| `/devices` | who holds what, and how well protected you are |
+| `/code` | show the code again, to add a computer at any time |
+| `/remove NAME` | forget a computer and disconnect it now |
+| `/new` | start a new conversation |
+| `/quit` | stop |
+
+`raidllm forget`, on another computer, makes it forget the main ones it knows.
+
+If a computer is not found by itself, use the address shown on the main one:
+`raidllm join 192.168.1.20:7420`. A firewall may ask for permission the first time.
+Only the main computer has to be reachable (TCP port 7420, and UDP 7421 for finding it).
+
+## Models
+
+Compressed to about 5 bits per weight. Sizes are for the whole model, which every
+computer keeps on disk so it can take over for another.
+
+| Model | On each disk | Download on the main computer |
+|---|---|---|
+| SmolLM2 1.7B | 1.0 GB | 3.4 GB |
+| Qwen3 1.7B | 0.9 GB | 4.1 GB |
+| Qwen3 4B | 2.3 GB | 8.0 GB |
+| Qwen3 8B | 4.3 GB | 16.4 GB |
+| Qwen3 14B | 8.3 GB | 29.5 GB |
+| Qwen3 32B | 19.5 GB | 65.5 GB |
+
+The download is compressed piece by piece and each piece is then deleted, so it
+never needs that much disk at once. It can be interrupted and continues later.
+
+## How it is kept private
+
+- The 6-digit code is never used as a key. It goes through SPAKE2, where each
+  attempt tests one guess and listening in gives nothing to work on later. Wrong
+  codes cause growing delays and change the code; each code works once; and a person
+  still has to say yes.
+- Paired devices share a long random key. Every connection adds a fresh key exchange
+  (X25519), and everything sent is encrypted and checked (ChaCha20-Poly1305).
+- Devices also talk to each other directly, with a separate key for each pair.
+- Keys are kept in `~/.raidllm`, readable only by you. There is no account and no
+  server of ours. The internet is used only to download models, from Docker Hub.
+- Anyone on the same network can see that a main computer is running, and its name.
+- A computer you let in takes part in computing your conversation, so it could read
+  it. Only let in computers you trust.
+
+## How it survives a loss
+
+Each computer holds some layers of the model, and the memory of the conversation for
+those layers. That memory is copied in the background to exactly the neighbours
+that would take over, which also have the weights on disk. When a computer goes
+silent they load the layers, use the copied memory, and the answer continues. If
+the neighbours have no room, the layers are split again and the conversation is read
+again, which takes longer. If the model no longer fits at all, the answer waits until
+a computer returns. Computers that come back, or join late, are added while it runs.
+The same copying is used between healthy computers to move layers and even out the
+load, for example after a loss.
+
+## Limits
+
+- The main computer has to stay on.
+- It computes on the processor only, not on graphics cards.
+- Reading a long text is slower than with uncompressed weights.
+- Text only, one conversation at a time, always the most likely word.
+- Tested with SmolLM2 1.7B and Qwen3 8B, as separate processes on one Linux machine.
+  The other models are checked against their published files but were not run. Not yet tested on Windows, on
+  a Mac or over real Wi-Fi.
+
+## Tests
+
+```bash
+python tests/netcheck.py
+```
+
+```bash
+python tests/layout.py
+```
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/cluster.py kill
+```

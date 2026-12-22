@@ -1,0 +1,85 @@
+"""Which models fit the devices that are here right now, and how well."""
+import shutil
+from . import fetch
+from .head import NoRoom, plan
+from .worker import usable
+
+OK, TIGHT, NO = "ok", "tight", "no"
+
+
+class _D:
+    """Stand-in for a device, with the capacity it would have for one model."""
+
+    def __init__(self, id, cap, ms):
+        self.id, self.cap, self.ms = id, cap, ms
+
+
+def weigh(name, devices, ctx, main_free_disk):
+    """devices: [(info, is_main)]. info comes from each device's own report."""
+    m = fetch.CATALOG[name]
+    L, per, params = m["shape"]["L"], fetch.layer_ram(m, ctx), fetch._params(m)
+    share, sims, why = fetch.share_size(m), [], None
+    for i, (info, is_main) in enumerate(devices):
+        room = usable(info["ram"] - (fetch.head_ram(m, ctx) if is_main else 0))
+        cap = int(min(L, room // per))
+        if not is_main and share - info["stored"].get(name, 0) > info["disk"] * 0.95:
+            cap = 0                           # cannot store its copy of the model
+        sims.append(_D(i, cap, 1.2 * params / max(info["rate"], 1) * 1000))
+    out = dict(name=name, title=m["title"], note=m.get("note", ""), ready=fetch.manifest(name) is not None,
+               download=fetch.download_size(m), need=L * per + fetch.head_ram(m, ctx))
+    if not out["ready"]:
+        biggest = max(s for f, s, _ in m["files"])
+        own = share + m["shape"]["vocab"] * m["shape"]["d"] * 2.625 + biggest
+        if own > main_free_disk * 0.95:
+            why = f"needs {own / 1e9:.0f} GB of free disk here"
+    try:
+        p = plan(sims, L)
+    except NoRoom:
+        return dict(out, state=NO, why=why or "too big for these devices")
+    if why:
+        return dict(out, state=NO, why=why)
+    total = sum(d.cap for d in sims)
+    others = [d for d, (_, is_main) in zip(sims, devices) if not is_main and d.cap]
+    out["safe"] = bool(others) and all(total - d.cap >= L for d in others)
+    stages = [(hi - lo) * d.ms / 1000 for d, lo, hi in p]
+    # About three tokens land between wrong guesses; a wrong guess costs one full
+    # pass. The main device also does the guessing and the final scoring.
+    rate = next((i["rate"] for i, is_main in devices if is_main), max(i["rate"] for i, _ in devices))
+    g = fetch.CATALOG[m["guesser"]]
+    guess = (g["shape"]["L"] * fetch._params(g) + g["shape"]["vocab"] * g["shape"]["d"]) / 2 / rate
+    out["speed"] = 3 / (sum(stages) + max(stages) + 3 * guess + m["shape"]["vocab"] * m["shape"]["d"] / rate)
+    out["uses"] = len(p)
+    return dict(out, state=OK if out["speed"] >= 2 else TIGHT)
+
+
+def options(devices, ctx, home=None):
+    disk = shutil.disk_usage(home or fetch.HOME).free
+    return [weigh(n, devices, ctx, disk) for n, m in fetch.CATALOG.items() if not m.get("hidden")]
+
+
+def recommend(opts):
+    """The smartest one that is comfortable, preferring one that survives a loss."""
+    fit = [o for o in opts if o["state"] != NO]
+    for test in (lambda o: o["state"] == OK and o["safe"], lambda o: o["state"] == OK):
+        good = [o for o in fit if test(o)]
+        if good:
+            return good[-1]
+    return max(fit, key=lambda o: o["speed"]) if fit else None
+
+
+def table(opts, best, devices):
+    lend = sum(usable(i["ram"]) for i, _ in devices) / 1e9
+    n = len(devices)
+    rows = [f"Your {n} device{'s' if n > 1 else ''} can lend {lend:.1f} GB of memory together.", ""]
+    for i, o in enumerate(opts, 1):
+        if o["state"] == NO:
+            tail = o["why"]
+        else:
+            words = o["speed"] * 0.75
+            pace = f"{words:.0f}" if words >= 1.5 else f"{words:.1f}"
+            tail = f"{o['note']}; roughly {pace} word{'' if pace == '1' else 's'} a second"
+            if n > 1:
+                tail += "; survives losing a device" if o["safe"] else "; NOT protected if a device leaves"
+        got = "downloaded" if o["ready"] else f"{o['download'] / 1e9:.1f} GB download"
+        rows.append(f"{'>' if o is best else ' '} {i}. {o['title']:<14}{o['need'] / 1e9:5.1f} GB   {got:<18} {tail}")
+    return "\n".join(rows)

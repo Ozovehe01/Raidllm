@@ -1,0 +1,457 @@
+{
+ "smollm2-135m": {
+  "title": "SmolLM2 135M",
+  "hidden": true,
+  "q4": true,
+  "guesser": null,
+  "repo": "ai/smollm2",
+  "end": 2,
+  "prefix": "",
+  "shape": {
+   "d": 576,
+   "L": 30,
+   "ff": 1536,
+   "h": 9,
+   "kvh": 3,
+   "hd": 64,
+   "vocab": 49152
+  },
+  "files": [
+   [
+    "model.safetensors",
+    269060552,
+    "5af571cbf074e6d21a03528d2330792e532ca608f24ac70a143f6b369968ab8c"
+   ],
+   [
+    "config.json",
+    861,
+    "8eb740e8bbe4cff95ea7b4588d17a2432deb16e8075bc5828ff7ba9be94d982a"
+   ],
+   [
+    "tokenizer.json",
+    2104556,
+    "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c"
+   ]
+  ]
+ },
+ "qwen3-0.6b": {
+  "title": "Qwen3 0.6B",
+  "repo": "ai/qwen3",
+  "end": 151645,
+  "prefix": "<think>\n\n</think>\n\n",
+  "q4": true,
+  "guesser": null,
+  "shape": {
+   "d": 1024,
+   "L": 28,
+   "ff": 3072,
+   "h": 16,
+   "kvh": 8,
+   "hd": 128,
+   "vocab": 151936
+  },
+  "files": [
+   [
+    "config.json",
+    726,
+    "660db3b73d788119c04535e48cf9be5f55bc3100841a718637ae695b442f27dd"
+   ],
+   [
+    "model.safetensors",
+    1503300328,
+    "f47f71177f32bcd101b7573ec9171e6a57f4f4d31148d38e382306f42996874b"
+   ],
+   [
+    "tokenizer.json",
+    11422654,
+    "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+   ]
+  ],
+  "hidden": true
+ },
+ "smollm2-1.7b": {
+  "title": "SmolLM2 1.7B",
+  "note": "quick to download, basic answers",
+  "q4": true,
+  "guesser": "smollm2-135m",
+  "repo": "ai/smollm2",
+  "end": 2,
+  "prefix": "",
+  "shape": {
+   "d": 2048,
+   "L": 24,
+   "ff": 8192,
+   "h": 32,
+   "kvh": 32,
+   "hd": 64,
+   "vocab": 49152
+  },
+  "files": [
+   [
+    "model.safetensors",
+    3422777952,
+    "f55217be716b6a997b97b9d8d7eb6fad02e00858f5010ec24f64603c3a98a0e8"
+   ],
+   [
+    "config.json",
+    908,
+    "994f50b16abb4ae00880baefe03c10260b5bd608d2bf586f7056ca05a534feea"
+   ],
+   [
+    "tokenizer.json",
+    2104556,
+    "9ca9acddb6525a194ec8ac7a87f24fbba7232a9a15ffa1af0c1224fcd888e47c"
+   ]
+  ]
+ },
+ "qwen3-1.7b": {
+  "title": "Qwen3 1.7B",
+  "repo": "ai/qwen3",
+  "end": 151645,
+  "prefix": "<think>\n\n</think>\n\n",
+  "q4": true,
+  "guesser": "qwen3-0.6b",
+  "shape": {
+   "d": 2048,
+   "L": 28,
+   "ff": 6144,
+   "h": 16,
+   "kvh": 8,
+   "hd": 128,
+   "vocab": 151936
+  },
+  "files": [
+   [
+    "config.json",
+    726,
+    "1ddb5b89ebc90dcb417a45c213d818577e65976454d29385c8f6140771d95197"
+   ],
+   [
+    "model-00001-of-00002.safetensors",
+    3441185608,
+    "169ad53ec313c3a34b06c0809216e4fc072cce444a5d4ff2b59690d064130ed5"
+   ],
+   [
+    "model-00002-of-00002.safetensors",
+    622329984,
+    "912becff8d60672aa8628ef08c05898d9adf17c2ad4ae3caf99b065622fdeff9"
+   ],
+   [
+    "model.safetensors.index.json",
+    25605,
+    "0d660e94b165eb912669a5249dff44b83188c4777a07ddb9611fb78d91b0578d"
+   ],
+   [
+    "tokenizer.json",
+    11422654,
+    "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+   ]
+  ],
+  "note": "small and quick"
+ },
+ "qwen3-4b": {
+  "title": "Qwen3 4B",
+  "repo": "ai/qwen3",
+  "end": 151645,
+  "prefix": "",
+  "q4": true,
+  "guesser": "qwen3-0.6b",
+  "shape": {
+   "d": 2560,
+   "L": 36,
+   "ff": 9728,
+   "h": 32,
+   "kvh": 8,
+   "hd": 128,
+   "vocab": 151936
+  },
+  "files": [
+   [
+    "config.json",
+    727,
+    "5beea1a4a34c62782bfb2f911c606741a3bab8f92d80a118fa053c28af12e8ba"
+   ],
+   [
+    "model-00001-of-00003.safetensors",
+    3957900840,
+    "75311d91bb08cf0b882913da464a1e722a31fb44db35208663487efb7a3d8ed6"
+   ],
+   [
+    "model-00002-of-00003.safetensors",
+    3987450520,
+    "0b48adbb1f60e901153d91907ba11ce63bd4b8b584482e730f48808d055dfba1"
+   ],
+   [
+    "model-00003-of-00003.safetensors",
+    99630640,
+    "7dd39ccca5e4de123c74c14af44c9bf2eb75df33b4614382af0134528e060d5d"
+   ],
+   [
+    "model.safetensors.index.json",
+    32819,
+    "d6c42883a895dfef5b0080ed2116a1bcd764f558406b98923d675978a1abf29c"
+   ],
+   [
+    "tokenizer.json",
+    11422654,
+    "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+   ]
+  ],
+  "note": "good everyday answers"
+ },
+ "qwen3-8b": {
+  "title": "Qwen3 8B",
+  "repo": "ai/qwen3",
+  "end": 151645,
+  "prefix": "<think>\n\n</think>\n\n",
+  "q4": true,
+  "guesser": "qwen3-0.6b",
+  "shape": {
+   "d": 4096,
+   "L": 36,
+   "ff": 12288,
+   "h": 32,
+   "kvh": 8,
+   "hd": 128,
+   "vocab": 151936
+  },
+  "files": [
+   [
+    "config.json",
+    728,
+    "f7c4eadfbbf522470667b797a3c89be2524832d2d599797248dc304fff447c30"
+   ],
+   [
+    "model-00001-of-00005.safetensors",
+    3996250744,
+    "31d6a825ae35f11fb85b195b4c42c146c051e446433125a215336abdf95cbf5f"
+   ],
+   [
+    "model-00002-of-00005.safetensors",
+    3993160032,
+    "5991236cea6fe21f3d43cab0f0e84448734fbbe0789816202989f2ddc9d18282"
+   ],
+   [
+    "model-00003-of-00005.safetensors",
+    3959604768,
+    "c5185c4794be2d8a9784d5753c9922db38df478ce11f9ed0b415b7304d896836"
+   ],
+   [
+    "model-00004-of-00005.safetensors",
+    3187841392,
+    "b5ee7de71fbf17db3d5704e0c8f2bc7d005ca9e1d7ca2aeb19827b0cfcaa917a"
+   ],
+   [
+    "model-00005-of-00005.safetensors",
+    1244659840,
+    "20c2d6366ab85c90786ccdd829cd2b9e7d30ef3b2ebbb998280e7e4014b542ff"
+   ],
+   [
+    "model.safetensors.index.json",
+    32878,
+    "f9fdbcb91c23971c13ec5d5f2573d2349e8f61f2f049371ec699281748fdb1bc"
+   ],
+   [
+    "tokenizer.json",
+    11422654,
+    "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+   ]
+  ],
+  "note": "noticeably smarter"
+ },
+ "qwen3-14b": {
+  "title": "Qwen3 14B",
+  "repo": "ai/qwen3",
+  "end": 151645,
+  "prefix": "<think>\n\n</think>\n\n",
+  "q4": true,
+  "guesser": "qwen3-0.6b",
+  "shape": {
+   "d": 5120,
+   "L": 40,
+   "ff": 17408,
+   "h": 40,
+   "kvh": 8,
+   "hd": 128,
+   "vocab": 151936
+  },
+  "files": [
+   [
+    "config.json",
+    728,
+    "e73c3664ca09b10a673fef0c22e8a6b456201d49bd4713c9691f775720e8857a"
+   ],
+   [
+    "model-00001-of-00008.safetensors",
+    3841788544,
+    "e942bdbdf08857d16a8fef7d1dae9fceabeb4e84def6043485fe2f6f085dab0e"
+   ],
+   [
+    "model-00002-of-00008.safetensors",
+    3963750816,
+    "f7c9c6eee628f5ad831d2d1d292e120505e5fcadeb38f88b4d3c4cb86306ccf9"
+   ],
+   [
+    "model-00003-of-00008.safetensors",
+    3963750880,
+    "dfb8c5df9404b41ad6ae74e8b6b367135f017b4467b884cf71b17c71954f18a9"
+   ],
+   [
+    "model-00004-of-00008.safetensors",
+    3963750880,
+    "eab286fec759e3e59ab228621aefa0fef14ed56039e06f959e67257d5af7604d"
+   ],
+   [
+    "model-00005-of-00008.safetensors",
+    3963750880,
+    "97f0dc2992e59da95c466eff6f4fd0c8335843bbc36ed5c913a6f5150748c0e6"
+   ],
+   [
+    "model-00006-of-00008.safetensors",
+    3963750880,
+    "9e8e76a013cd5e253865b792991e0b410f869b136b3c500079b531b09198e99e"
+   ],
+   [
+    "model-00007-of-00008.safetensors",
+    3963750880,
+    "0aee70ee6e91dc00d818804fb47f124d13ee4ad5b4a64553e09dbf9391cd5750"
+   ],
+   [
+    "model-00008-of-00008.safetensors",
+    1912371880,
+    "0d6b92296e326d39bbbaeb32c3ec454ac606da843d4c8ffa8edf010b62b8c9e0"
+   ],
+   [
+    "model.safetensors.index.json",
+    36514,
+    "62d7ad35757bae5e7baa452cb1483178b7daa50e869e923226b8da10871f7ebc"
+   ],
+   [
+    "tokenizer.json",
+    11422654,
+    "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+   ]
+  ],
+  "note": "strong, slower"
+ },
+ "qwen3-32b": {
+  "title": "Qwen3 32B",
+  "repo": "ai/qwen3",
+  "end": 151645,
+  "prefix": "<think>\n\n</think>\n\n",
+  "q4": true,
+  "guesser": "qwen3-0.6b",
+  "shape": {
+   "d": 5120,
+   "L": 64,
+   "ff": 25600,
+   "h": 64,
+   "kvh": 8,
+   "hd": 128,
+   "vocab": 151936
+  },
+  "files": [
+   [
+    "config.json",
+    728,
+    "97e295b63283935788fac5e4f8860862a56d4089538cafc93f0431f2ebe483bb"
+   ],
+   [
+    "model-00001-of-00017.safetensors",
+    3957109648,
+    "52562b2ff97b61764260273e71bf5b4cf8a66f569399398f26dec0300fcf1316"
+   ],
+   [
+    "model-00002-of-00017.safetensors",
+    3900791760,
+    "e26764b2c6878e3fb7198895fa833ec62838d84a19665e6abfbae43c6daf02b3"
+   ],
+   [
+    "model-00003-of-00017.safetensors",
+    3900791760,
+    "6c5ba7bed9c52bc121e75cbe8a7be46936d0006cc80f42a6d5886ed40b4c2a62"
+   ],
+   [
+    "model-00004-of-00017.safetensors",
+    3900791800,
+    "f736f6ac4d8c30866107fb1185a05b3c3cfce9717720082f466fa44e691bcec8"
+   ],
+   [
+    "model-00005-of-00017.safetensors",
+    3900791800,
+    "a52ed375c083209c54d42ac510afeb1fbb5af4f193be2dc7d103f665a0f212d3"
+   ],
+   [
+    "model-00006-of-00017.safetensors",
+    3900791800,
+    "37fae28990b0e4a70228549d040c0393e87bee3820d59e58e47844974d8dff5b"
+   ],
+   [
+    "model-00007-of-00017.safetensors",
+    3900791800,
+    "37776006aeaba29eca8bc73b2b963fe3477e1c2e3f6a27cb9527be75b905e1bf"
+   ],
+   [
+    "model-00008-of-00017.safetensors",
+    3900791800,
+    "73e74e9129674fe330948005075d70ab4fa0b92b68fb220c5a693f9cea553730"
+   ],
+   [
+    "model-00009-of-00017.safetensors",
+    3900791800,
+    "a044b3602a01bd8ea62ff51badf9cc038ab1d73d97399480e6a55b4c86fa7fa6"
+   ],
+   [
+    "model-00010-of-00017.safetensors",
+    3900791800,
+    "9966612ba7ecfc2cd2e592fb95224b86d743271ff88e172cc272a4b26382aa75"
+   ],
+   [
+    "model-00011-of-00017.safetensors",
+    3900791800,
+    "e2a058a0ac7d4b992b731c29221ecfb4b76b8a48d9004d0e8a62ba44f699845c"
+   ],
+   [
+    "model-00012-of-00017.safetensors",
+    3900791800,
+    "58a1aa89093fea07325f787072a468e3482a470ff4b7fe5ead5f749683907c40"
+   ],
+   [
+    "model-00013-of-00017.safetensors",
+    3900791800,
+    "35f3381bab31a23370c37d922290aeecdf603418336058fb86fe42d8f51ac40c"
+   ],
+   [
+    "model-00014-of-00017.safetensors",
+    3900791800,
+    "8713b062ddc178acf5917610b7f4b64eede833b2ea4aa37bd562dcf2f3a3339d"
+   ],
+   [
+    "model-00015-of-00017.safetensors",
+    3900791800,
+    "bec439d23931821a236d8f62fa79deecf5551bd25602278aa2ae0ce432b378cf"
+   ],
+   [
+    "model-00016-of-00017.safetensors",
+    3900791800,
+    "e569139fadd61fe7c8f9eb1c976d9a627cae48c57ddf228cfbd0593c59c64ff7"
+   ],
+   [
+    "model-00017-of-00017.safetensors",
+    3055341992,
+    "1f47c318fcd7797c0f85b4233cb754438b10e795b8bc874889090c416a94bd38"
+   ],
+   [
+    "model.safetensors.index.json",
+    58330,
+    "bed42c6c55274bc08a1f616bceb3bcb84b3f02cb6584c573bd18c6519291ecd0"
+   ],
+   [
+    "tokenizer.json",
+    11422654,
+    "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+   ]
+  ],
+  "note": "the smartest here, slow on most computers"
+ }
+}

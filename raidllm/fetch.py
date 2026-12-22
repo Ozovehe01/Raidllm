@@ -1,0 +1,209 @@
+"""The model catalog: what can be downloaded, how big it is, and preparing it.
+
+Models are downloaded piece by piece, checked against pinned checksums,
+compressed, and split into one file per layer. Each downloaded piece is deleted
+once used, so a 16 GB model never needs 16 GB of disk.
+"""
+import hashlib, json, os, sys, time, urllib.request
+import torch
+from safetensors.torch import save_file
+
+HOME = os.environ.get("RAIDLLM_HOME", os.path.join(os.path.expanduser("~"), ".raidllm"))
+CATALOG = json.load(open(os.path.join(os.path.dirname(__file__), "catalog.json")))
+NAMES = {"input_layernorm": "n1", "post_attention_layernorm": "n2", "self_attn.q_norm": "qn",
+         "self_attn.k_norm": "kn", "self_attn.q_proj": "q", "self_attn.k_proj": "k", "self_attn.v_proj": "v",
+         "self_attn.o_proj": "o", "mlp.gate_proj": "gate", "mlp.up_proj": "up", "mlp.down_proj": "down"}
+
+
+def folder(name):
+    return os.path.join(HOME, "models", name)
+
+
+# ---- sizes, known before anything is downloaded
+def _params(m):
+    c = m["shape"]
+    return 2 * c["d"] * c["hd"] * (c["h"] + c["kvh"]) + 3 * c["d"] * c["ff"]
+
+
+def layer_ram(m, ctx):
+    """RAM for one layer: weights plus conversation memory."""
+    c = m["shape"]
+    x, kv = (0.625, 4) if m["q4"] else (2, 2)
+    return _params(m) * x + 2 * c["kvh"] * c["hd"] * ctx * kv
+
+
+def share_size(m):
+    """What every device has to store on disk."""
+    return m["shape"]["L"] * _params(m) * (0.625 if m["q4"] else 2)
+
+
+def head_ram(m, ctx):
+    """Extra RAM on the main device: output layer plus the guessing model."""
+    total = 0
+    for x in (m, CATALOG[m["guesser"]]):
+        total += x["shape"]["vocab"] * x["shape"]["d"] * (0.625 if x["q4"] else 2)
+    return total + x["shape"]["L"] * layer_ram(x, ctx)
+
+
+def download_size(m):
+    return sum(size for file, size, _ in m["files"] if file.endswith(".safetensors"))
+
+
+# ---- downloading
+def sha(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while b := f.read(8 << 20):
+            h.update(b)
+    return h.hexdigest()
+
+
+_drawn = [0.0]
+
+
+def bar(label, got, size, t0, done=0):
+    if got < size and time.monotonic() - _drawn[0] < 0.25:
+        return
+    _drawn[0] = time.monotonic()
+    speed = (got - done) / 1e6 / max(time.time() - t0, 0.01)
+    print(f"\r  {label}: {100 * got // size}%  {got / 1e6:.0f} of {size / 1e6:.0f} MB  {speed:.0f} MB/s   ",
+          end="", flush=True)
+
+
+def _token(repo):
+    u = f"https://auth.docker.io/token?service=registry.docker.io&scope=repository:{repo}:pull"
+    return json.load(urllib.request.urlopen(u, timeout=30))["token"]
+
+
+def _download(repo, file, size, digest, to, label):
+    """Resumes after interruptions; the result always matches the checksum."""
+    part = to + ".part"
+    if os.path.exists(to):
+        return
+    for attempt in range(8):
+        try:
+            at = os.path.getsize(part) if os.path.exists(part) else 0
+            if at < size:
+                rq = urllib.request.Request(f"https://registry-1.docker.io/v2/{repo}/blobs/sha256:{digest}")
+                # not forwarded when the registry redirects to its file host
+                rq.add_unredirected_header("Authorization", "Bearer " + _token(repo))
+                rq.add_header("Range", f"bytes={at}-")
+                t0 = time.time()
+                with urllib.request.urlopen(rq, timeout=60) as r, open(part, "ab") as f:
+                    if at and r.status != 206:
+                        f.truncate(0)
+                        at = 0
+                    got = at
+                    while b := r.read(1 << 20):
+                        f.write(b)
+                        got += len(b)
+                        if size > 5e6:
+                            bar(label, got, size, t0, at)
+                if size > 5e6:
+                    print()
+            if os.path.getsize(part) >= size:
+                if sha(part) == digest:
+                    return os.replace(part, to)
+                os.remove(part)
+                raise OSError("the file arrived damaged")
+        except OSError as e:
+            print(f"\n  Trying again ({e})", file=sys.stderr)
+            time.sleep(2 + attempt * 3)
+    raise SystemExit("The download keeps failing. Check your internet connection and run this again; "
+                     "it continues where it stopped.")
+
+
+# ---- preparing
+def manifest(name):
+    p = os.path.join(folder(name), "manifest.json")
+    return json.load(open(p)) if os.path.exists(p) else None
+
+
+def _write(path, file, tensors):
+    p = os.path.join(path, file)
+    save_file({k: v.contiguous() for k, v in tensors.items()}, p + ".part")
+    os.replace(p + ".part", p)
+
+
+def _pack(tensors, q4):
+    from .q4 import compress
+    out = {}
+    for k, w in tensors.items():
+        if k in ("n1", "n2", "qn", "kn", "norm"):
+            out[k] = w.float()
+        elif q4 and k != "embed":
+            out[k + ".p"], out[k + ".s"] = compress(w)
+        else:
+            out[k] = w.to(torch.bfloat16)
+    return out
+
+
+def _target(t):
+    """Which output file and short name a downloaded tensor belongs to."""
+    t = t.removeprefix("model.")
+    if t.startswith("layers."):
+        _, i, rest = t.split(".", 2)
+        return f"layer-{int(i):03d}.safetensors", NAMES[rest.removesuffix(".weight")]
+    return "head.safetensors", {"embed_tokens.weight": "embed", "norm.weight": "norm", "lm_head.weight": "out"}[t]
+
+
+def prepare(name, say=print):
+    """Download, check, compress and split a model. Safe to interrupt."""
+    from .model import Config, Weights
+    if manifest(name):
+        return folder(name)
+    m, path = CATALOG[name], folder(name)
+    raw = os.path.join(path, "raw")
+    os.makedirs(raw, exist_ok=True)
+    files = {f: (s, d) for f, s, d in m["files"]}
+    for f in files:
+        if not f.endswith(".safetensors"):
+            _download(m["repo"], f, *files[f], os.path.join(path, f), f)
+    c, want = Config(path), m["shape"]
+    if [c.d, c.L, c.ff, c.h, c.kvh, c.hd] != [want[k] for k in ("d", "L", "ff", "h", "kvh", "hd")]:
+        raise SystemExit(f"{name}: the catalog does not match the model")
+    idx = os.path.join(path, "model.safetensors.index.json")
+    shards = [f for f in files if f.endswith(".safetensors")]
+    where = json.load(open(idx))["weight_map"] if os.path.exists(idx) else None
+    parts, expect = {}, {}
+
+    def expected(names):
+        for t in names:
+            f, k = _target(t)
+            expect.setdefault(f, set()).add(k)
+
+    def missing(f):
+        return not os.path.exists(os.path.join(path, f))
+    if where:
+        expected(where)
+    for n, sh in enumerate(shards):
+        if where and not any(s == sh and missing(_target(t)[0]) for t, s in where.items()):
+            continue                          # everything in this piece is already done
+        local = os.path.join(raw, sh)
+        _download(m["repo"], sh, *files[sh], local, f"{m['title']}, part {n + 1} of {len(shards)}")
+        with Weights(local) as w:
+            if not where:
+                expected(w.meta)
+            for t in sorted(w.meta):
+                f, k = _target(t)
+                if missing(f):
+                    parts.setdefault(f, {})[k] = w.get(t)
+                    if set(parts[f]) == expect[f]:
+                        ts = parts.pop(f)
+                        if f == "head.safetensors" and m["q4"] and "out" not in ts:
+                            ts["out"] = ts["embed"]      # shared table: compress a copy for output
+                        _write(path, f, _pack(ts, m["q4"]))
+                        print(f"\r  Compressing: {f.split('.')[0]}   ", end="", flush=True)
+        print()
+        os.remove(local)
+    say("  Checking...")
+    out = {f: [os.path.getsize(os.path.join(path, f)), sha(os.path.join(path, f))]
+           for f in sorted(os.listdir(path))
+           if f == "config.json" or f.startswith("layer-") and f.endswith(".safetensors")}
+    if len(out) != m["shape"]["L"] + 1 or missing("head.safetensors"):
+        raise SystemExit("The model is incomplete. Run this again.")
+    p = os.path.join(path, "manifest.json")
+    with open(p + ".part", "w") as f:
+        json.dump(out, f)
+    os.replace(p + ".part", p)
+    return path
