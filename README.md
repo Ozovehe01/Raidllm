@@ -128,3 +128,8 @@ python tests/layout.py
 ```bash
 RAIDLLM_HOME=~/.raidllm python tests/cluster.py kill
 ```
+
+## Credits and license
+
+Made by Abdulrahman Musa and Claude. Free to use, change and share under the
+[MIT License](LICENSE).
