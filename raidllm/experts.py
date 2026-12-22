@@ -141,6 +141,10 @@ class _Ask:
         self.t0, self.out, self.late = time.monotonic(), None, 0
 
 
+class Unwanted(Exception):
+    """Whoever wanted this result is gone, or has changed their mind."""
+
+
 class Shared:
     """Experts worked out by whichever computer will be done first. Because they
     remember nothing, any question can be asked again, to anyone who has a copy."""
@@ -153,6 +157,7 @@ class Shared:
         self.pace, self.trip, self.bad = 1e-3, {}, {}      # seconds per expert and word; per question
         self.hold, self.keep, self.order = [], [], threading.Event()
         self.run, self.first = secrets.token_hex(4), {}    # tells our numbers from those of an earlier session
+        self.unwanted = lambda: False         # asked while waiting for a part that nobody has
         self.closed, self.stats = False, dict(here=0, asked=0, again=0)
         for f in (self._serve, self._give, self._tidy):
             threading.Thread(target=f, daemon=True).start()
@@ -187,8 +192,8 @@ class Shared:
         for i in sorted(range(len(jobs)), key=lambda i: -len(jobs[i][1])):
             e, rows = jobs[i]
             while not (can := [(p, t) for p, t in self._where(layer, e) if p != but] or self._where(layer, e)):
-                if self.closed:
-                    raise RuntimeError("closed")
+                if self.closed or self.unwanted():
+                    raise Unwanted
                 self.tell(dict(t="missing", layer=layer, s=e // STRIPE))
                 self.bad.clear()
                 time.sleep(0.1)               # a computer with this part has to come back
@@ -210,8 +215,15 @@ class Shared:
         return n
 
     def work(self, layer, y, jobs):
-        dealt, out, mine = self._deal(layer, jobs), [None] * len(jobs), []
         waiting = set()
+        try:
+            return self._work(layer, y, jobs, waiting)
+        finally:
+            for n in waiting:
+                self.open.pop(n, None)
+
+    def _work(self, layer, y, jobs, waiting):
+        dealt, out, mine = self._deal(layer, jobs), [None] * len(jobs), []
         for p, idx in dealt.items():
             if p == self.me:
                 mine = idx
@@ -225,6 +237,8 @@ class Shared:
                 out[i] = x
             self.stats["here"] += len(mine)
         while any(x is None for x in out):
+            if self.closed or self.unwanted():
+                raise Unwanted
             with self.news:
                 if not any(self.open[n].out is not None or self.open[n].conn.closed for n in waiting):
                     self.news.wait(max(0.001, min(0.05, min(self.open[n].due for n in waiting) - time.monotonic())))
@@ -258,9 +272,9 @@ class Shared:
                         for i, x in zip(idx, r.split([len(jobs[i][1]) for i in idx])):
                             out[i] = x
                     elif failed or p != a.who or a.late % 3 == 0:     # slow is not lost: ask again rarely
+                        if failed and p == a.who:
+                            time.sleep(0.02)  # it is gone, and nobody else has it
                         waiting.add(self._ask(p, layer, y, jobs, idx))
-        for n in waiting:
-            del self.open[n]
         return torch.cat(out)
 
     # ---- network threads

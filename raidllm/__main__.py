@@ -20,7 +20,7 @@ def main():
     s.add_argument("--wait", type=int, default=0, metavar="N", help="continue by itself once N devices are here")
     s.add_argument("--timeout", type=float, default=1.0, help="seconds of silence before a device counts as gone")
     s.add_argument("--context", type=int, default=4096)
-    s.add_argument("--shared", action="store_true", help="what you type in this window is for everyone in the group to see")
+    s.add_argument("--one-at-a-time", dest="one", action="store_true", help="answer one person after the other instead of everyone at once")
     j = sp.add_parser("join", help="add this device to a cluster")
     j.add_argument("address", nargs="?", help="only needed if the main device is not found by itself")
     j.add_argument("--code", help="the 6 digits shown on the main device (asked for if left out)")
@@ -141,7 +141,7 @@ class Node:
 
     def __init__(self, o, name, me, threads, trusted=None, local=None, pairing=None, port=0, keep=True):
         import torch
-        from . import chats, fetch, pair, private, q4, web
+        from . import chats, fetch, q4, web
         from .succession import Door, Standby
         from .talk import Desk
         mine = max(1, cores() // 2)
@@ -149,125 +149,52 @@ class Node:
         q4.warmup(mine)
         self.o, self.name, self.me, self.run = o, name, me, secrets.token_hex(8)
         self.ui, self.leading, self.child, self.threads = Console(), False, None, threads
-        self.closing, self.crashes, self.asked = False, 0, {}
+        self.closing, self.crashes = False, 0
         self.door = Door(me.uid, name, me.cluster, port, trusted, local, pairing,
                          on_bad=lambda ip: self.ui.notes.put(f"Refused a device at {ip} that is not paired."))
         self.standby = Standby(me, self.door, self.run, say=self.ui.notes.put)
-        self.chats = chats.Chats(os.path.join(fetch.HOME, "chats", me.cluster) if keep else None, me.uid,
-                                 private.Person(lambda: pair.load("person.json", None), lambda d: pair.save("person.json", d)) if keep else None)
-        for cid, nid in self.chats.waiting("queued", "busy", owned=True):   # from an earlier session
-            self.chats.put(cid, dict(self.chats.node(cid, nid), state="stopped"))
-        self.lead, self.waits, self.deaf = None, {}, threading.local()
-        self.desk = Desk(self.chats, lambda: (self.hub.view.get("model") or {}).get("name"), self.give, self.halt)
-        self.hub = web.Hub(self.chats, uid=me.uid, name=name, lead=False, kept=keep)
+        self.chats = chats.Chats(os.path.join(fetch.HOME, "my-chats") if keep else None)
+        self.hub = web.Hub(self.chats, uid=me.uid, name=name, lead=False, kept=keep, queue={})
+        self.desk = Desk(self.chats, self.hub, lambda: (self.hub.view.get("model") or {}).get("name"))
         self.ui.on_note = lambda text: self.hub.set_mine(note=dict(at=time.time(), text=text))
         self.standby.on_page = self.page_news
-        self.hub.key = self.chats.person.words
         self.page = web.Page(self.hub)
 
-    # ---- private conversations: ours are changed here, and lent out for each answer
-    def give(self, cid, nid):
-        """Lend one question to whoever leads. If that fails, mind() tries again."""
-        j, conn, self.waits[nid] = self.desk.job(cid, nid), self.standby.conn, time.monotonic()
-        if self.leading and self.lead:
-            self.lead.job(j)
-        elif conn and not conn.closed:
-            conn.send(j)
-
-    def halt(self, cid, nid):
-        conn = self.standby.conn
-        nid = nid or (self.hub.view.get("busy") or {}).get("nid")
-        if self.leading and self.lead:
-            self.lead._quiet(cid, nid)
-        elif nid and conn and not conn.closed:
-            conn.send(dict(t="do", a=dict(do="stop", cid=cid, aid=nid)))
-
-    def mind(self):
-        """See that every private question of ours is with whoever leads now. One that was
-        lost together with a leader is asked again, with the words it already had."""
-        v = self.hub.view
-        if v.get("phase") != "chat" or not self.leading and (not (c := self.standby.conn) or c.closed):
-            return
-        there, now = {(v.get("busy") or {}).get("nid"), *v.get("queue", [])}, time.monotonic()
-        for cid, nid in self.chats.waiting("queued", "busy", owned=True):
-            if nid in there:
-                self.waits[nid] = now
-            elif now - self.waits.setdefault(nid, now) > 2:
-                n = self.chats.node(cid, nid)
-                if n["state"] == "busy":
-                    self.chats.put(cid, dict(n, state="queued", v=n["v"] + 1))
-                self.give(cid, nid)
-
-    def private(self, a):
-        """Handle a request about a private conversation; None if it is about a shared one."""
-        if a.get("do") == "key":
-            if not self.chats.person.add(a["words"]):
-                return dict(error="That key is not complete, or has a typing mistake.")
-            self.chats.seen.clear()
-            return {}
-        if not self.desk.takes(a):
-            return None
-        if a.get("do") in ("send", "again", "branch", "go") and self.hub.view.get("phase") not in ("chat", "memory", "takeover"):
-            return dict(error="No main computer is connected right now. Try again in a moment.")
+    def ask(self, a):
+        """The person here did something with their conversations."""
+        if a.get("do") in ("send", "again", "branch", "go"):
+            end = time.monotonic() + 8
+            while not self.desk.lead and time.monotonic() < end:      # between two leaders
+                time.sleep(0.05)
+            if not self.desk.lead or self.hub.view.get("phase") not in ("chat", "memory", "takeover"):
+                return dict(error="No main computer is connected right now. Try again in a moment.")
         return self.desk.act(a)
 
     def page_news(self, conn, msg):
-        """Following: what the leader sends for the page and the stored conversations."""
-        t = msg["t"]
-        if t == "welcome":
-            conn.send(dict(t="digest", d=self.chats.digest()))
-            for a in self.unheard():          # asked just as the last leader was lost
-                conn.send(dict(t="do", a=a))
-        elif t == "page":
-            self.hub.heard(msg["ev"])
-        elif t == "chat":
-            self.deaf.on = True               # no need to send this back
+        """Following: what the leader sends for the page, and about our own answers."""
+        if msg["t"] == "welcome":
+            conn.send(dict(t="look"))
+        elif conn is self.standby.conn:
             try:
-                self.chats.merge(msg["chat"])
-            finally:
-                self.deaf.on = False
-        elif t == "digest":
-            for c in self.chats.differing(msg["d"]):
-                conn.send(dict(t="chat", chat=c))
-
-    def unheard(self):
-        """Questions from our page of which no leader has shown a sign yet. The one that
-        got them may have been lost with them, so the next one hears them again."""
-        self.asked = {k: a for k, a in list(self.asked.items()) if not self.chats.node(a["cid"], k)}
-        return list(self.asked.values())
+                (self.hub.heard if msg["t"] == "page" else self.desk.heard)(msg["ev"] if msg["t"] == "page" else msg)
+            except (KeyError, TypeError, ValueError, AttributeError):
+                pass                          # nonsense from another device changes nothing
 
     def follow_page(self, name=None, **kw):
-        """Requests from our own page go to the leader."""
-        from .talk import Talk
-
-        def up(msg):
-            conn = self.standby.conn
-            if msg["t"] == "chat" and not getattr(self.deaf, "on", False) and conn and not conn.closed:
-                conn.send(msg)
-        self.hub.far = up
+        """Our own page while someone else leads, or nobody."""
+        self.hub.far = None
 
         def act(a):
-            done = self.private(a)
-            if done is not None:
-                return done
-            do, end = a.get("do"), time.monotonic() + 8
-            if do in ("send", "again", "branch"):
-                self.unheard()
-                self.asked[str(a["aid" if do == "send" else "nid"])] = dict(a, cid=str(a["cid"]))
-            while not (conn := self.standby.conn) or conn.closed:     # between two leaders
-                if self.hub.act is not act:   # we are the next one
-                    return self.hub.act(a)
-                if time.monotonic() > end:
-                    break
-                time.sleep(0.05)
+            do, conn = a.get("do"), self.standby.conn
+            if do in self.desk.DOES:
+                return self.ask(a)
             if not conn or conn.closed:
-                self.asked.clear()            # the page keeps the text and says so
                 return dict(error="No main computer is connected right now. Try again in a moment.")
             if do == "here":
                 if not self.standby.able:
                     return dict(error="This computer does not have a full copy yet.")
                 conn.send(dict(t="lead"))
-            elif do in Talk.FAR:
+            elif do == "model":
                 conn.send(dict(t="do", a=a))
             else:
                 return dict(error="That only works on the main computer.")
@@ -275,6 +202,9 @@ class Node:
         self.hub.act = act
         self.hub.set_mine(**dict(dict(lead=False, original=self.door.trusted is not None, able=False, away=name is None,
                                       code=None, ask=None, paired=None, join=None), **kw))
+        if name:
+            conn = self.standby.conn
+            self.desk.meet(lambda m: conn.closed or conn.send(m), name)
 
     def announce(self):
         """Say where the page is, once, and open it."""
@@ -375,7 +305,7 @@ def follow(node, find, remember, to=None):
         while not sb.left:
             line = ui.poll()
             remember()
-            node.mind()
+            node.desk.mind()
             if able and not sb.able:
                 able = False
                 node.hub.set_mine(able=False)
@@ -383,7 +313,7 @@ def follow(node, find, remember, to=None):
             if sb.able and sb.rep and not able:
                 able = True
                 node.hub.set_mine(able=True)
-                say(f"This computer can now take over if {cand['name']} leaves. Type /here to chat from here.")
+                say(f"This computer can now take over if {cand['name']} leaves. Type /here to lead from here.")
             word = (line or "").strip()
             if word == "/quit" or line is None and ui.eof and sys.stdin and sys.stdin.isatty():
                 return None
@@ -393,8 +323,9 @@ def follow(node, find, remember, to=None):
                 for x in sb.rep["layout"]:
                     say(f"  {x['name']}: layers {x['lo'] + 1}-{x['hi']}")
             elif word:
-                say(f"Chat on the page, or on {cand['name']}. Commands here: /here  /devices  /quit")
+                say("Ask on the page of this computer. Commands here: /here  /devices  /quit")
             time.sleep(0.02)
+        node.desk.left(cand["name"], bool(sb.to))
         node.hub.set_mine(away=True, able=False)
         if sb.end:
             say(sb.end["why"])
@@ -529,6 +460,7 @@ def start(o):
             role = follow(node, find, lambda: None, to=away)
         else:
             h = Head(node.door, o.context, timeout=o.timeout, say=node.ui.notes.put)
+            h.many = not o.one and pair.load("settings.json", {}).get("many", True)
             h.open()
             if not o.no_work:
                 node.help(None)
@@ -544,7 +476,7 @@ def lead_on(node, role, find, remember):
     from .head import Head
     rep, ui = role["rep"], node.ui
     say(f"\n{role['was']} disappeared. This computer is taking over..." if role["gone"] else
-        "\nThe chat is moving to this computer...")
+        "\nThe lead is moving to this computer...")
     h = Head(node.door, rep["ctx"], timeout=getattr(node.o, "timeout", 1.0), say=ui.notes.put,
              original=node.door.trusted is not None, term=rep["term"] + 1)
     h.names = {rep["leader"]: role["was"]}
@@ -560,46 +492,53 @@ def lead(node, h, role=None):
     from .talk import Switch, Talk
     o, ui, name, node.leading = node.o, node.ui, node.name, True
     trusted = node.door.trusted
-    o.model, o.wait = getattr(o, "model", None), getattr(o, "wait", 0)
+    o.model, o.wait = None if role else getattr(o, "model", None), getattr(o, "wait", 0)      # taking over: the model stays
     try:
         beacon = pair.announce(h.port, FIND, h.beacon)
     except OSError:
         beacon = None
     threading.Thread(target=rivals, args=(h, node.me), daemon=True).start()
 
-    hub, was = node.hub, hub_was(node)
+    hub = node.hub
     o.begin = False
-
-    def switch(name):
-        o.model, o.begin = name, True
-    talk = Talk(h, node.chats, hub, switch, was)
-    talk.tick = h.tick = lambda: ui.poll("\n", lines=False)
-    node.lead = talk
-    st = dict(phase="takeover" if role else "gather", work=None, problem=None, short=0.0)
+    talk = Talk(h, hub.view.get("events") or [])      # the page keeps its history
+    h.tick = lambda: ui.poll("\n", lines=False)
+    st = dict(phase="takeover" if role else "gather", work=None, problem=None, short=0.0, one=False)
 
     def news(text, **kw):
         talk.log = (talk.log + [dict(kw, at=time.time(), text=text)])[-60:]
     ui.on_note = news
 
-    def on_page(w, msg):
+    def model(a):
+        if a["name"] not in fetch.CATALOG:
+            return dict(error="There is no such model.")
+        o.model, o.begin = a["name"], True    # when the answers that have begun are finished
+        return {}
+
+    def many(on):
+        """Answer everyone at once, or one after the other."""
+        h.many = on
+        pair.save("settings.json", dict(many=on))
+        if on and st["one"] and h.current and not o.model:
+            o.model, o.begin = h.model, True  # it was loaded with room for a single conversation
+
+    def take(msg, who, to):
+        """From a person's computer, or from our own page."""
+        t = msg["t"]
         try:
-            if msg["t"] == "do":
-                bad = talk.act(msg["a"], far=True).get("error")
+            if t == "job":
+                talk.job(msg, who, to)
+            elif t == "halt":
+                talk.halt(msg["nid"], who)
+            elif t == "mark":
+                talk.mark(dict(msg["mark"]), msg["nid"], who)
+            elif t == "look":                 # just connected
+                talk.forget(who)
+                to(dict(t="page", ev=dict(t="view", view=hub.view)))
+            elif t == "do" and msg["a"]["do"] == "model":
+                bad = model(msg["a"]).get("error")
                 if bad:
-                    h.tell(dict(t="page", ev=dict(t="note", text=bad)), w)
-            elif msg["t"] == "job":
-                talk.job(msg)
-            elif msg["t"] == "chat":
-                c = node.chats.merge(msg["chat"]) or {}
-                for k, n in c.get("nodes", {}).items():
-                    if n["state"] == "queued" and "owner" not in c:        # asked there while the lead moved here
-                        talk.jobs.append((c["id"], k))
-            else:                             # just connected: make both copies equal
-                for c in node.chats.differing(msg["d"]):
-                    h.tell(dict(t="chat", chat=c), w)
-                h.tell(dict(t="digest", d=node.chats.digest()), w)
-                for ev in hub.catch_up(far=True):
-                    h.tell(dict(t="page", ev=ev), w)
+                    to(dict(t="page", ev=dict(t="note", text=bad)))
         except (KeyError, TypeError, ValueError, AttributeError):
             pass                              # nonsense from another device changes nothing
 
@@ -611,20 +550,38 @@ def lead(node, h, role=None):
             if not trusted:
                 return dict(error="Only the original main computer can remove devices.")
             ui.calls.put(lambda: h.remove(str(a["name"])))
+        elif do == "many":
+            ui.calls.put(lambda: many(bool(a["on"])))
+        elif do == "model":
+            return model(a)
         elif do != "here":
-            done = node.private(a)
-            return talk.act(a) if done is None else done
+            return node.ask(a)
         return {}
-    h.on_page, hub.far, hub.act = on_page, h.tell, act
+    mine = {}                                 # answers to what was typed in this window: [conversation, letters shown]
+
+    def heard(m):
+        """About the answers for this computer."""
+        node.desk.heard(m)
+        x = m["t"] == "live" and mine.get(m["nid"])
+        if x:
+            text = node.desk.parts.get(m["nid"], ((), ""))[1]
+            print(text[x[1]:], end="", flush=True)
+            x[1] = max(x[1], len(text))
+    h.on_page, h.on_left, hub.far, hub.act = lambda w, m: take(m, w.uid, w.conn.send), talk.gone, h.tell, act
     screen = Screen(h, node, talk, st)
     ui.tick = screen.draw
+    node.desk.meet(lambda m: take(m, h.uid, heard), name)
 
     def event(e):
+        if e["kind"] == "fewer":
+            return ui.notes.put(f"Less memory now, so there is room for {e['lanes']} answer{'s' if e['lanes'] > 1 else ''} at the same time instead of {e['was']}.")
         who = " and ".join(e["dead"]) if e.get("dead") else e.get("name", "")
         if e["kind"] == "loss":
-            talk.mark(kind="loss", who=who, secs=round(e["silent"] + e["recover"], 1), kept=e["from_mirror"], of=e["tokens"])
+            talk.mark(dict(kind="loss", who=who, secs=round(e["silent"] + e["recover"], 1), kept=e["from_mirror"], of=e["tokens"]))
         elif e["kind"] == "join":
-            talk.mark(kind="join", who=who)
+            talk.mark(dict(kind="join", who=who))
+            if h.had and h.many and not o.model and choose.lanes(h.model, [(d.info, h.is_local(d)) for d in here()], h.ctx) > len(h.lanes):
+                o.model = h.model             # room for more again: load it anew once nobody waits for an answer
         screen.event = dict(kind=e["kind"], who=who, at=time.time())
         if e["kind"] == "loss":
             who = " and ".join(e["dead"]) or "a device"
@@ -688,6 +645,9 @@ def lead(node, h, role=None):
         elif word == "/remove":
             say(f"{rest.strip()} removed." if h.remove(rest.strip()) else
                 f"No paired device has that name. Paired: {', '.join(trusted.names().values()) or 'none'}")
+        elif word in ("/many", "/one"):
+            many(word == "/many")
+            say("Everyone gets answers at the same time now." if h.many else "One person after the other now. Everyone else waits for their turn.")
         elif word == "/quit":
             raise EOFError
         else:
@@ -791,68 +751,35 @@ def lead(node, h, role=None):
         return t.compile() if hasattr(t, "compile") else t
 
     def carry_on():
-        """Show the conversation so far and finish the answer that was cut off."""
-        tok, rep = tokenizer(role["rep"]["model"]), role["rep"]
-        ids, turn = list(rep["T"]), rep["turn"]
-        talk.tok = tok
+        """Take over: every answer goes on as soon as the computer it is for asks for it."""
+        rep = role["rep"]
+        talk.tok = tokenizer(rep["model"])
         screen.draw(True)
         h.resume(rep, role["gone"])
-        kept = ", after rereading the conversation" if not h.events else f", {h.events[-1]['from_mirror']} of {h.events[-1]['tokens']} tokens of memory kept"
+        kept = ", after rereading the conversations" if not h.events else f", {h.events[-1]['from_mirror']} of {h.events[-1]['tokens']} tokens of memory kept"
         h.on_event = event
         secs = time.monotonic() - role["t0"]
-        say(f"Ready after {secs:.1f}s{kept}.\n")
+        say(f"Ready after {secs:.1f}s{kept}. Your own conversations are on your page.\n")
         news(f"{role['was']} left. {name} took over in {secs:.1f}s{kept}." if role["gone"] else
-             f"The chat moved from {role['was']} to {name}.")
+             f"The lead moved from {role['was']} to {name}.")
         screen.event = dict(kind="lead", who=role["was"], to=name, at=time.time())
-        ours = not turn.get("cid") or node.chats.mine(turn["cid"])
-        busy = turn["state"] == "busy" and (turn.get("lent") or node.chats.node(turn.get("cid"), turn.get("nid")))
-        if ours:
-            recall(tok, [] if turn["state"] == "new" else ids, busy, fetch.CATALOG[h.model]["prefix"])
-        else:
-            say("Someone's private conversation goes on. It is not shown here.")
-        talk.leftovers(turn)
-        for a in node.unheard():              # our own page asked while nobody led
-            talk.act(a)
-        if busy:
-            last = h.events[-1] if h.events else {}
-
-            def note():
-                talk.mark(kind="lead" if role["gone"] else "move", who=role["was"], to=name, secs=round(secs, 1),
-                          kept=last.get("from_mirror", 0), of=last.get("tokens", 0))
-            do(turn["cid"], turn["nid"], ours, (ids[:turn["start"]], ids[turn["start"]:]), note)
-        return turn.get("cid") if ours else None
-
-    def do(cid, nid, aloud, past=None, note=lambda: None):
-        """Make one answer; aloud: also show it in this window."""
-        first = [bool(past)]                  # its text so far is already on the screen
-
-        def show(text):
-            if aloud and not first[0]:
-                print(text, end="", flush=True)
-            first[0] = False
-        n = talk.run(cid, nid, show, past, note)
-        if aloud and n and n["state"] == "failed":
-            say(n["why"])
-        elif aloud and n:
-            x = n["stats"]
-            say(f"\n\n[{x['new']} tokens, {x['rate'] or 0} per second, first words after {x['first'] or 0}s]")
 
     def set_up():
         while True:
             model = pick()
             if prepare(model):
                 say("Loading...")
-                st["phase"] = "load"
+                st["phase"], st["one"] = "load", not h.many
                 screen.draw(True)
-                h.use(model)
+                h.use(model, choose.lanes(model, [(d.info, h.is_local(d)) for d in here()], h.ctx) if h.many else 1)
                 if ready_all():
                     show(h)
-                    say("\nType a message. Commands: /model  /devices  /new  /code  /remove NAME  /quit")
+                    say("\nType a message. Commands: /model  /devices  /new  /code  /remove NAME  /one  /many  /quit")
                     return tokenizer(model)
 
     try:
         if role:
-            typed = carry_on()
+            carry_on()
         else:
             say(f"{name} is the main computer.")
             invite()
@@ -866,49 +793,64 @@ def lead(node, h, role=None):
                     h.close()
                     return None
                 time.sleep(0.05)
-            talk.leftovers()
-            typed = None
             talk.tok = set_up()
-        mine, prompt = set(), True            # typed: the conversation of this window
-
-        def each():
-            h.idle()                          # stay healthy while you think
-            talk.rest()
-            return talk.jobs or o.model
+        typed, prompt = None, True            # typed: the conversation of this window
         while True:
             try:
-                if o.model:
-                    raise Switch
-                job = talk.next()
-                if job:
-                    do(*job, job[1] in mine)
-                    prompt = prompt or job[1] in mine
-                    continue
-                if prompt:
+                for aid, (cid, _) in list(mine.items()):
+                    n = node.chats.node(cid, aid)
+                    if n and n["state"] in ("queued", "busy"):
+                        continue
+                    del mine[aid]
+                    prompt = True
+                    if n and n["state"] == "failed":
+                        say(n["why"])
+                    elif n and n.get("stats"):
+                        x = n["stats"]
+                        say(f"\n\n[{x['new']} tokens, {x['rate'] or 0} per second, first words after {x['first'] or 0}s]")
+                if prompt and not mine:
                     print("\nyou> ", end="", flush=True)
-                line = ui.wait(each)
-                prompt = line is not None
-                if line is None or command(line) or not line.strip():
+                    prompt = False
+                line = ui.poll("\n", lines=not mine)
+                busy = talk.step(start=not o.model)
+                if busy:
+                    h.step(0.05)
+                elif o.model:
+                    raise Switch
+                else:
+                    h.idle()                  # stay healthy while everyone thinks
+                    talk.rest()
+                    if line is None:
+                        if ui.eof and ui.lines.empty() and not talk.queue:
+                            raise EOFError
+                        time.sleep(0.02)
+                if line is None:
+                    continue
+                prompt = True
+                if not line.strip() or command(line):
                     continue
                 if line.strip() == "/devices":
                     show(h)
                 elif line.strip() == "/new":
-                    typed, h.turn = None, dict(state="new")
+                    typed = None
                 elif line.strip() == "/model":
                     raise Switch
                 elif line.strip().startswith("/"):
-                    say("Commands: /model  /devices  /new  /code  /remove NAME  /quit")
+                    say("Commands: /model  /devices  /new  /code  /remove NAME  /one  /many  /quit")
                 else:
-                    typed = typed if typed and not (node.chats.look(typed) or dict(gone=1)).get("gone") else secrets.token_hex(8)
-                    aid = secrets.token_hex(8)
-                    mine.add(aid)
-                    act(dict(do="send", cid=typed, parent=(node.chats.look(typed) or {}).get("leaf"), shared=getattr(o, "shared", False),
-                             uid=secrets.token_hex(8), aid=aid, text=line, taste="exact"))
+                    typed, aid = typed if typed in node.chats.d else secrets.token_hex(8), secrets.token_hex(8)
+                    mine[aid] = [typed, 0]
+                    bad = node.ask(dict(do="send", cid=typed, parent=(node.chats.d.get(typed) or {}).get("leaf"),
+                                        uid=secrets.token_hex(8), aid=aid, text=line, taste="exact")).get("error")
+                    if bad:
+                        del mine[aid]
+                        say(bad)
             except Switch:
+                talk.stop_all()
                 talk.tok, prompt = set_up(), True
     except Moved as e:
         to = {k: e.args[0][k] for k in ("uid", "name", "addr")}
-        say(f"\nThe chat has moved to {to['name']}. This computer keeps helping.")
+        say(f"\nThe lead has moved to {to['name']}. This computer keeps helping.")
         h.step_down(to)
         return dict(to=to)
     except EOFError:
@@ -917,7 +859,8 @@ def lead(node, h, role=None):
         h.close()
         raise
     finally:
-        h.stop, node.lead = True, None
+        h.stop, hub.far = True, None
+        node.desk.left(name, True)
         ui.tick, ui.on_note = lambda: None, lambda text: node.hub.set_mine(note=dict(at=time.time(), text=text))
         if beacon:
             beacon.close()
@@ -939,23 +882,6 @@ def rivals(h, me):
                     h.moved = f
                 elif f["term"] >= h.term:
                     h.term = f["term"] + 1
-
-
-def recall(tok, ids, busy, prefix):
-    """Print a conversation from its tokens."""
-    turns = tok.decode(ids, skip_special_tokens=False).split("<|im_start|>")[1:]
-    for i, t in enumerate(turns):
-        who, _, text = t.partition("\n")
-        text = text.removeprefix(prefix).split("<|im_end|>")[0]
-        last = busy and i == len(turns) - 1
-        if who == "system":
-            continue
-        print(f"you> {text}\n" if who == "user" else text + ("" if last else "\n\n"), end="", flush=True)
-
-
-def hub_was(node):
-    """What happened before we led, so that the page keeps its history."""
-    return node.hub.view.get("events") or []
 
 
 def facts(h):
@@ -988,7 +914,7 @@ class Screen:
         self.due = time.monotonic() + 0.2
         h, node, ui = self.h, self.node, self.node.ui
         node.hub.set_view(self.view())
-        node.mind()
+        node.desk.mind()
         left = ui.now and max(0, round(ui.now["end"] - time.monotonic(), -1))
         t = node.door.trusted
         node.hub.set_mine(lead=True, away=False, able=True, original=h.original,
@@ -1031,8 +957,7 @@ class Screen:
                     model=dict(name=h.model, title=model["title"], thinks=bool(model["prefix"]), L=model["shape"]["L"]) if model else None,
                     devices=[one(d) for d in devs] + [one(d) for d in known if d not in devs],
                     risk=facts(h) if model and h.ends and devs else None, opts=self.opts,
-                    busy=dict(cid=talk.now[0], nid=talk.now[1]) if talk.now else None,
-                    queue=[n for _, n in list(talk.jobs)], reading=h.reading, events=talk.log, event=self.event)
+                    many=h.many, lanes=len(h.lanes), busy=len(talk.now), waiting=len(talk.queue), events=talk.log, event=self.event)
 
 
 def show(h):
@@ -1062,7 +987,7 @@ def show(h):
     if not able:
         say("  This one has to stay on until another device has a full copy and memory to spare.")
     elif f["short"]:
-        say(f"  If this one leaves, {' or '.join(able)} keeps the chat, but can only answer once there is enough memory again.")
+        say(f"  If this one leaves, {' or '.join(able)} takes over, but can only answer once there is enough memory again.")
     else:
         say(f"  This one can vanish too: {' or '.join(able)} would take over"
             + (", after rereading the conversation." if f["reread"] else "."))

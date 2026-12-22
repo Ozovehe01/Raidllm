@@ -166,7 +166,7 @@ def _at(typingctx, p, i):
     return p(p, types.intp), lambda ctx, b, sig, a: b.gep(a[0], [a[1]])
 
 
-_dot1, _dot4 = _kernel(1), _kernel(4)
+_dot1, _dot2, _dot3, _dot4 = (_kernel(n) for n in (1, 2, 3, 4))
 
 
 @njit(fastmath=True, nogil=True)
@@ -210,9 +210,15 @@ def _matmul(w, ws, xq, xs, xc, y):
                     for i in range(4):
                         y[n + i, r] = out[i] - _extra(ws, xc, r, n + i)
                 else:
-                    for i in range(n, N):
-                        _dot1(pw, ps, _at(_ptr(xq), i * C), _at(_ptr(xs), i * G), _ptr(out), G, C)
-                        y[i, r] = out[0] - _extra(ws, xc, r, i)
+                    k, px, pz = N - n, _at(_ptr(xq), n * C), _at(_ptr(xs), n * G)
+                    if k == 3:
+                        _dot3(pw, ps, px, pz, _ptr(out), G, C)
+                    elif k == 2:
+                        _dot2(pw, ps, px, pz, _ptr(out), G, C)
+                    else:
+                        _dot1(pw, ps, px, pz, _ptr(out), G, C)
+                    for i in range(k):
+                        y[n + i, r] = out[i] - _extra(ws, xc, r, n + i)
 
 
 class Q4:
@@ -313,7 +319,7 @@ def _kernel64(N):
     return dot
 
 
-_off1, _off4 = _kernel64(1), _kernel64(4)
+_off1, _off2, _off3, _off4 = (_kernel64(n) for n in (1, 2, 3, 4))
 
 
 @intrinsic
@@ -351,18 +357,19 @@ def _rows(w, sb, r0, r1, xq, xs, xc, y, y0):
     """Rows r0..r1 of one matrix times every input, into y[y0:]."""
     N, C, G, out = xq.shape[0], xq.shape[1], xs.shape[1], np.empty(4, np.float32)
     for n in range(0, N, 4):
-        if n + 4 <= N:
-            for r in range(r0, r1):
-                _off4(_u8(w + r * (C // 2)), _u16(sb + r * G * 4), _at(_ptr(xq), n * C), _at(_ptr(xs), n * G),
-                      _at(_ptr(xc), n * G), _ptr(out), G, C)
-                for i in range(4):
-                    y[y0 + n + i, r] = out[i]
-        else:
-            for i in range(n, N):
-                for r in range(r0, r1):
-                    _off1(_u8(w + r * (C // 2)), _u16(sb + r * G * 4), _at(_ptr(xq), i * C), _at(_ptr(xs), i * G),
-                          _at(_ptr(xc), i * G), _ptr(out), G, C)
-                    y[y0 + i, r] = out[0]
+        k, x, z, c = min(4, N - n), _at(_ptr(xq), n * C), _at(_ptr(xs), n * G), _at(_ptr(xc), n * G)
+        for r in range(r0, r1):
+            pw, ps = _u8(w + r * (C // 2)), _u16(sb + r * G * 4)
+            if k == 4:
+                _off4(pw, ps, x, z, c, _ptr(out), G, C)
+            elif k == 3:
+                _off3(pw, ps, x, z, c, _ptr(out), G, C)
+            elif k == 2:
+                _off2(pw, ps, x, z, c, _ptr(out), G, C)
+            else:
+                _off1(pw, ps, x, z, c, _ptr(out), G, C)
+            for i in range(k):
+                y[y0 + n + i, r] = out[i]
 
 
 @njit(parallel=True, fastmath=True, nogil=True)

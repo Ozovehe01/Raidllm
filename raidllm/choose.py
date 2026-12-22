@@ -1,7 +1,7 @@
 """Which models fit the devices that are here right now, and how well."""
 import shutil
 from . import fetch
-from .head import NoRoom, split
+from .head import NoRoom, _As, arrange, fits, heirs, split
 from .worker import usable
 
 OK, TIGHT, NO = "ok", "tight", "no"
@@ -14,10 +14,11 @@ class _D:
         self.id, self.cap, self.ms, self.fit, self.room, self.dense, self.size = id, cap, ms, None, 0, 0, 0
 
 
-def weigh(name, devices, ctx, main_free_disk, running=None):
-    """devices: [(info, is_main)]. info comes from each device's own report."""
+def weigh(name, devices, ctx, main_free_disk, running=None, lanes=1):
+    """devices: [(info, is_main)]. info comes from each device's own report.
+    lanes: how many conversations have to fit at the same time."""
     m = fetch.CATALOG[name]
-    L, per, params = m["shape"]["L"], fetch.layer_ram(m, ctx), fetch._params(m)
+    L, per, params = m["shape"]["L"], fetch.layer_ram(m, ctx * lanes), fetch._params(m)
     share, sims, why = fetch.share_size(m) + fetch.lead_size(m), [], None
     for i, (info, is_main) in enumerate(devices):
         room = usable(info["ram"] - (fetch.head_ram(m, ctx) if is_main else 0))
@@ -28,10 +29,12 @@ def weigh(name, devices, ctx, main_free_disk, running=None):
         if not is_main and part - info["stored"].get(name, 0) > info["disk"] * 0.95:
             cap = room = 0                    # cannot store its copy of the model
         d = _D(i, cap, 1.2 * params / max(info["rate"], 1) * 1000)
+        d.lead = int(min(L, max(0, room - fetch.head_ram(m, ctx)) // per))      # its layers if it had to lead as well
         if "experts" in m["shape"]:
             d.dense = per - fetch.experts_ram(m)
             d.size, d.every = fetch.experts_ram(m), [(0, 0)]
             d.fit, d.room, d.cap = cap, room, int(min(L, room // d.dense))
+            d.lead = int(min(L, max(0, room - fetch.head_ram(m, ctx)) // d.dense))
         sims.append(d)
     out = dict(name=name, title=m["title"], note=m.get("note", ""), ready=name == running or fetch.complete(name),
                download=fetch.download_size(m), need=L * per + fetch.head_ram(m, ctx))
@@ -54,6 +57,7 @@ def weigh(name, devices, ctx, main_free_disk, running=None):
     else:
         total = sum(d.cap for d in sims)
         out["safe"] = bool(others) and all(total - d.cap >= L for d in others)
+    out["quick"] = _quick(p, [m for _, m in devices])
     stages = [(hi - lo) * d.ms / 1000 for d, lo, hi in p]
     # About three tokens land between wrong guesses; a wrong guess costs one full
     # pass. The main device also does the guessing and the final scoring.
@@ -65,9 +69,36 @@ def weigh(name, devices, ctx, main_free_disk, running=None):
     return dict(out, state=OK if out["speed"] >= 2 else TIGHT)
 
 
+def _quick(p, mains):
+    """How many of the devices could be lost without reading the conversations again:
+    their neighbours have room for their layers. Without the main device, the largest of
+    the others also has to lead."""
+    p, n = arrange(p), 0
+    for i, (d, _, _) in enumerate(p):
+        ds = [_As(*x) for x in p]
+        if mains[d.id]:
+            x, y = max(((x, y) for x, (y, _, _) in zip(ds, p) if y is not d), key=lambda x: x[1].lead, default=(None, None))
+            if not x or y.lead < x.n:         # it cannot even keep its own
+                continue
+            x.cap = y.lead
+        n += fits(heirs(ds, i))
+    return n
+
+
 def options(devices, ctx, home=None, running=None):
     disk = shutil.disk_usage(home or fetch.HOME).free
     return [weigh(n, devices, ctx, disk, running) for n, m in fetch.CATALOG.items() if not m.get("hidden")]
+
+
+def lanes(name, devices, ctx, most=8):
+    """How many conversations at once there is room for, without giving up anything else."""
+    one = weigh(name, devices, ctx, 1e18, name)
+    for n in range(most, 1, -1):
+        x = weigh(name, devices, ctx, 1e18, name, n)
+        if x["state"] != NO and x["safe"] >= one.get("safe", False) and x["uses"] <= one.get("uses", 0) and x.get("disk", 0) <= one.get("disk", 0) \
+                and x["quick"] >= one.get("quick", 0):
+            return n
+    return 1
 
 
 def recommend(opts):

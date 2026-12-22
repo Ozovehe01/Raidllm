@@ -6,8 +6,8 @@ const id = () => [...crypto.getRandomValues(new Uint8Array(8))].map(b => b.toStr
 const calm = matchMedia('(prefers-reduced-motion: reduce)');
 const store = { get: (k, d) => { try { return JSON.parse(localStorage['raidllm.' + k]) ?? d; } catch { return d; } }, set: (k, v) => { try { localStorage['raidllm.' + k] = JSON.stringify(v); } catch { /* private window */ } } };
 const ICON = {
-  drop: 'M7 10l5 5 5-5', blank: '', lock: 'M6 11h12v9H6zM8.5 11V8a3.5 3.5 0 0 1 7 0v3M12 14.5v2', people: 'M9 11a3 3 0 1 0 0-6 3 3 0 0 0 0 6zM3.5 19v-1.5a4 4 0 0 1 4-4h3a4 4 0 0 1 4 4V19M15.5 5.2a3 3 0 0 1 0 5.6M17.5 13.8a4 4 0 0 1 3 3.7V19',
-  plus: 'M12 5v14M5 12h14', side: 'M4 5h16v14H4zM9 5v14', dots: 'M6 12h.01M12 12h.01M18 12h.01', up: 'M12 19V5M6 11l6-6 6 6', stop: 'M7 7h10v10H7z',
+  drop: 'M7 10l5 5 5-5', blank: '',
+  plus: 'M12 5v14M5 12h14', side: 'M4 5h16v14H4zM9 5v14', dots: 'M5 12h2M11 12h2M17 12h2', up: 'M12 19V5M6 11l6-6 6 6', stop: 'M7 7h10v10H7z',
   down: 'M12 5v14M6 13l6 6 6-6', clip: 'M20 11l-8.5 8.5a5 5 0 0 1-7-7L13 4a3.4 3.4 0 0 1 4.8 4.8l-8.4 8.4a1.7 1.7 0 0 1-2.4-2.4L14.5 7.5', copy: 'M9 9h10v11H9zM5 15V4h10',
   again: 'M20 11a8 8 0 1 0-2 6M20 5v6h-6', edit: 'M4 20h4L19 9l-4-4L4 16zM13 7l4 4', left: 'M14 6l-6 6 6 6', right: 'M10 6l6 6-6 6', close: 'M6 6l12 12M18 6L6 18', words: 'M4 7h9M4 12h16M4 17h11M17 5l3 3',
   speak: 'M5 10v4h3l5 4V6L8 10zM16.5 9a4.5 4.5 0 0 1 0 6', go: 'M7 5l11 7-11 7z', trash: 'M5 7h14M10 7V4h4v3M7 7l1 13h8l1-13', pin: 'M9 4h6l-1 6 3 3H7l3-3zM12 13v7', save: 'M12 4v11M7 11l5 5 5-5M5 20h14', eye: 'M2.5 12S6 5.5 12 5.5 21.5 12 21.5 12 18 18.5 12 18.5 2.5 12 2.5 12zM12 9.5a2.5 2.5 0 1 1 0 5 2.5 2.5 0 0 1 0-5', check: 'M5 13l4 4 10-11', move: 'M4 12h14M13 7l5 5-5 5', bulb: 'M9 18h6M10 21h4M8 14a6 6 0 1 1 8 0c-.7.7-1 1.3-1 2H9c0-.7-.3-1.3-1-2z', gear: 'M4 7h10M18 7h2M4 17h2M10 17h10M14 5v4M8 15v4', file: 'M6 3h8l4 4v14H6zM14 3v4h4',
@@ -23,7 +23,7 @@ const and = a => a.length < 2 ? a.join('') : a.slice(0, -1).join(', ') + ' and '
 const or = a => and(a).replace(' and ', ' or ');
 
 // ---------------------------------------------------------------- what we know
-const S = { view: {}, mine: {}, chats: new Map(), full: new Map(), cur: null, live: null, settings: '', on: false, hello: false, hits: null, busySince: 0, files: [], replace: null };
+const S = { view: {}, mine: {}, chats: new Map(), full: new Map(), cur: null, live: {}, settings: '', on: false, hello: false, hits: null, files: [], replace: null };   // live: my answers that are being written, by id
 const TASTE = { exact: ['Exact', 'Always the likeliest word. Best for facts and code, and the fastest.'], balanced: ['Balanced', 'A little variety. A new answer differs from the last.'], lively: ['Lively', 'More surprising words. For stories and ideas.'] };
 let taste = store.get('taste', 'balanced'), think = store.get('think', false), key = '';
 if (location.hash.startsWith('#key=')) { store.set('key', location.hash.slice(5)); history.replaceState(null, '', '/'); }
@@ -62,22 +62,20 @@ async function listen() {
 
 function hear(e) {
   if (e.t === 'hello') {
-    S.hello = S.on = true; S.mine = e.mine; S.settings = e.settings?.text || ''; S.live = null;
+    S.hello = S.on = true; S.mine = e.mine; S.settings = e.settings?.text || ''; S.live = {};
     S.chats = new Map(e.chats.map(c => [c.id, c]));
     S.full.clear();
     const want = S.cur ?? store.get('cur'); if (want && S.chats.has(want)) open(want); else if (S.cur && !S.chats.has(S.cur)) S.cur = null;
   } else if (e.t === 'view') {
     const old = S.view, ev = e.view.event; S.view = e.view;
     for (const u of devs().map(d => d.uid).sort()) colour(u);      // the same colours on every computer
-    if (e.view.busy?.nid !== old.busy?.nid) { S.busySince = Date.now(); if (!e.view.busy) S.live = null; }
     if (ev && old.phase && ev.at !== old.event?.at) happened(ev);
   } else if (e.t === 'mine') {
     if (e.mine.away && !S.mine.away) S.awaySince = Date.now();
     if (e.mine.note?.at !== S.mine.note?.at) S.noteNew = true;
     S.mine = e.mine;
   } else if (e.t === 'live') {
-    if (S.live?.nid !== e.nid) S.live = { cid: e.cid, nid: e.nid, text: '' };
-    S.live.text = S.live.text.slice(0, e.off) + e.add;
+    S.live[e.nid] = (S.live[e.nid] || '').slice(0, e.off) + e.add;
     if (e.add && e.off) pulse();
     return drawLive();
   } else if (e.t === 'chat') patch(e.chat);
@@ -89,7 +87,8 @@ function patch(p) {
   if (p.id === 'settings') { S.settings = p.text || ''; return; }
   if (p.gone) { S.chats.delete(p.id); S.full.delete(p.id); if (S.cur === p.id) S.cur = null; return; }
   const nodes = Object.values(p.nodes || {}), c = S.chats.get(p.id) || { id: p.id, made: p.made, used: p.made };
-  for (const k of ['title', 'pin', 'leaf', 'owner']) c[k] = p[k];
+  for (const k of ['title', 'pin', 'leaf']) c[k] = p[k];
+  for (const n of nodes) if (!['queued', 'busy'].includes(n.state)) delete S.live[n.id];
   c.used = Math.max(c.used || 0, ...nodes.map(n => n.at)); S.chats.set(p.id, c);
   const f = S.full.get(p.id);
   if (f) { Object.assign(f.nodes, p.nodes); f.leaf = p.leaf; }
@@ -211,7 +210,7 @@ function paintAll() {
   if (!chat) { drawn.chat = null; drawCable(); } else drawn.flow = null;
   $('main').classList.toggle('fresh', !!chat && !(S.cur && S.full.get(S.cur)));
   drawTools();
-  if (!$('panel').hidden) once('panel', [v.devices, v.events?.length, v.risk, m, v.model, v.leader], drawPanel);
+  if (!$('panel').hidden) once('panel', [v.devices, v.events?.length, v.risk, m, v.model, v.leader, v.many, v.lanes, v.busy, v.waiting], drawPanel);
   drawAsk();
 }
 const ready = () => S.hello && !S.locked && (['chat', 'memory', 'takeover'].includes(S.view.phase) || S.peek && S.cur && S.full.has(S.cur));
@@ -232,7 +231,7 @@ function drawList() {
   const name = c => { if (hits) return 'Found'; if (c.pin) return 'Pinned'; const n = Math.round((today - day(c.used)) / 864e5); return n <= 0 ? 'Today' : n === 1 ? 'Yesterday' : n < 7 ? 'This week' : n < 31 ? 'This month' : new Date(c.used * 1000).toLocaleDateString(undefined, { month: 'long', year: 'numeric' }); };
   for (const c of [...S.chats.values()].filter(c => !hiding.has(c.id) && (!hits || hits.has(c.id))).sort((a, b) => !!b.pin - !!a.pin || b.used - a.used)) { const g = name(c); groups.has(g) || groups.set(g, []); groups.get(g).push(c); }
   $('list').replaceChildren(...(groups.size ? [...groups].map(([g, cs]) => el('section', null, el('h2', null, g), cs.map(c => el('div', { class: 'row' + (c.id === S.cur ? ' on' : '') },
-    el('button', { class: 'chat', 'aria-current': c.id === S.cur ? 'true' : null, onclick: () => { S.peek = true; open(c.id); } }, el('span', null, !c.owner && icon('people'), c.title || 'New conversation'), hits?.get(c.id) && el('small', null, hits.get(c.id))),
+    el('button', { class: 'chat', 'aria-current': c.id === S.cur ? 'true' : null, onclick: () => { S.peek = true; open(c.id); } }, el('span', null, c.title || 'New conversation'), hits?.get(c.id) && el('small', null, hits.get(c.id))),
     btn('dots', `Options for ${c.title || 'this conversation'}`, e => chatMenu(e.currentTarget, c), { 'aria-haspopup': 'menu' })))))
   : [el('p', { class: 'none' }, hits ? 'Nothing found.' : 'Your conversations will be listed here.')]));
 }
@@ -269,7 +268,7 @@ function models(setup) {
       if (o.name === now) return dialog.close();
       if (!o.ready && !await sure(`Download ${o.title}?`, `The main computer downloads ${gb(o.download)} from the internet and compresses it to ${gb(o.need)}. The others get it from there.`, 'Download')) return;
       if (dialog.open) dialog.close();
-      if (await act('model', { name: o.name }) && !setup) toast(S.view.busy ? `Switching to ${o.title} after this answer.` : `Switching to ${o.title}.`);
+      if (await act('model', { name: o.name }) && !setup) toast(S.view.busy ? `Switching to ${o.title} when the answers being written are finished.` : `Switching to ${o.title}.`);
     }
   }, el('span', null, el('strong', null, o.title), o.name === now ? el('em', null, 'In use') : o.best && el('em', null, 'Suggested')),
     el('span', { class: 'dim' }, o.state === 'no' ? sentence(o.why) : `${sentence(o.note)} About ${o.speed < 2 ? o.speed.toFixed(1) : Math.round(o.speed)} tokens a second.`),
@@ -290,10 +289,10 @@ function drawChat() {
   const p = path(f), last = p.at(-1), keep = [...p].reverse().find(n => n.role === 'assistant' && n.keep)?.keep, out = [];
   p.forEach((n, i) => {
     if (keep && n.id === keep && i) out.push(cached('cut', keep, () => el('p', { class: 'cut' }, 'The conversation grew too long for the model. From the next answer on it only sees what is below this line.')));
-    const sib = kids(f, n.parent), at = sib.findIndex(x => x.id === n.id), live = S.live?.nid === n.id && !['done', 'stopped', 'failed'].includes(n.state);
-    const sig = JSON.stringify([n, at, sib.length, n === last, S.replace?.id === n.id, S.words === n.id, S.view.model?.name, !!S.view.busy, S.on]);
+    const sib = kids(f, n.parent), at = sib.findIndex(x => x.id === n.id), busy = ['queued', 'busy'].includes(n.state), live = busy && n.id in S.live;
+    const sig = JSON.stringify([n, at, sib.length, n === last, S.replace?.id === n.id, S.words === n.id, S.view.model?.name, busy && [mine(n), S.view.many, S.view.busy > 0], S.on]);
     out.push(cached(n.id, sig, () => n.role === 'user' ? asked(f, n, sib, at) : answered(f, n, sib, at, n === last)));
-    if (live) fill(shown.get(n.id)[1], n, S.live.text, true);
+    if (live) fill(shown.get(n.id)[1], n, S.live[n.id], true);
   });
   let c = flow.firstChild;               // touch only what changed, so that selections survive
   for (const e of out) { if (c === e) c = c.nextSibling; else flow.insertBefore(e, c); }
@@ -332,7 +331,7 @@ const chip = (x, i, all) => el('span', { class: 'chip' }, icon('file'), el('butt
 function answered(f, n, sib, at, last) {
   const a = el('article', { class: 'answer ' + n.state, 'aria-label': 'Answer' }), body = el('div', { class: 'body' }), busy = n.state === 'queued' || n.state === 'busy';
   a.append(body);
-  if (S.words === n.id && !busy) body.append(choices(f, n)); else if (!busy || S.live?.nid !== n.id) fill(a, n, n.text, busy);
+  if (S.words === n.id && !busy) body.append(choices(f, n)); else if (!busy || !(n.id in S.live)) fill(a, n, n.text, busy);
   const s = n.stats, cid = f.id, more = n.state === 'stopped' && n.why !== 'full' || n.state === 'failed' && !n.why;
   if (busy) { if (sib.length > 1) add(a, el('div', { class: 'acts' }, versions(f, n, sib, at))); return a; }
   add(a, n.why && el('p', { class: 'why' }, n.why === 'full' ? 'The conversation is as long as this model can handle. Start a new one to go on.' : n.why),
@@ -346,6 +345,7 @@ function answered(f, n, sib, at, last) {
   return a;
 }
 
+const mine = n => S.mine.queue?.[n.id];
 const open_ = new Set();                 // thoughts that were unfolded
 function fill(a, n, text, busy) {
   const body = a.querySelector('.body'), marks = n.marks || [], crew = n.crew || [];
@@ -358,8 +358,9 @@ function fill(a, n, text, busy) {
   }
   out.push(...markdown(rest, { code: codeBox }));
   if (busy) {
-    const r = S.view.reading, q = (S.view.queue || []).indexOf(n.id), mine = S.view.busy?.nid === n.id;
-    if (!text || r) out.push(el('p', { class: 'state' }, el('i', { class: 'wait' }), !mine ? (q >= 0 && (S.view.busy || q > 0) ? 'Waits for the answer before it' : 'Starting') : r ? `Reading ${num(r[0])} of ${num(r[1])} tokens` : 'Reading your message'));
+    const q = mine(n), r = Array.isArray(q) && q;      // [read, of], or its place: 0 means it is being answered
+    if (!text || r || q > 0) out.push(el('p', { class: 'state' }, el('i', { class: 'wait' }), r ? `Reading ${num(r[0])} of ${num(r[1])} tokens` : q == null ? 'Starting' : q === 0 ? 'Reading your message'
+      : q === 1 ? (S.view.many ? 'All places are taken. Yours is next.' : 'Someone else has the model. You are next.') : `Waiting for your turn. ${many(q - 1, 'question')} before yours.`));
     else { const e = out.at(-1), into = e && !['PRE', 'DIV', 'DETAILS'].includes(e.tagName) ? (e.querySelector('li:last-child') || e) : null; (into || (out.push(el('p')), out.at(-1))).append(el('i', { class: 'caret' })); }
   } else if (!text && n.state === 'stopped') out.push(el('p', { class: 'dim' }, 'Stopped before the first word.'));
   body.replaceChildren(...out);
@@ -378,8 +379,8 @@ function mark(m) {
 }
 let liveDue = false;
 function drawLive() { if (liveDue) return; liveDue = true; requestAnimationFrame(() => {
-  liveDue = false; const n = S.live && S.full.get(S.cur)?.nodes[S.live.nid], e = n && shown.get(n.id); if (!e || !e[1].isConnected) return draw();
-  const stay = atEnd(); fill(e[1], n, S.live.text, true); drawCable(); if (stay) bottom(); drawTools();
+  liveDue = false; const f = S.full.get(S.cur), now = Object.keys(S.live).filter(k => f?.nodes[k] && shown.get(k)?.[1].isConnected); if (!now.length) return draw();
+  const stay = atEnd(); for (const k of now) fill(shown.get(k)[1], f.nodes[k], S.live[k], true); drawCable(); if (stay) bottom(); drawTools();
 }); }
 
 function codeBox(pre, code, lang, shut) {
@@ -390,7 +391,7 @@ function codeBox(pre, code, lang, shut) {
 
 // Every word with how sure the model was. Choosing another one starts a new version there.
 function choices(f, n) {
-  const same = n.model === S.view.model?.name && !S.view.busy, box = el('p', { class: 'words' });
+  const same = n.model === S.view.model?.name, box = el('p', { class: 'words' });
   const from = n.think ? n.odds.findIndex(o => o?.[2] === '</think>') + 1 : 0;
   n.odds.forEach((o, k) => {
     if (!o || k < from) return; const [p, alt, text] = o, sure = p == null || p >= .9;
@@ -399,7 +400,7 @@ function choices(f, n) {
     box.append(el('button', { type: 'button', class: 'w' + Math.min(4, Math.floor((1 - p) * 5)), 'aria-label': `${text.trim() || 'space'}, ${Math.round(p * 100)}% sure`, onclick: e => pop(e.currentTarget, el('div', { class: 'alts' },
       el('p', null, `The model gave “${text.trim() || '␣'}” a ${Math.round(p * 100)}% chance here. It also considered:`),
       alt.map(([tid, q, s]) => el('button', { type: 'button', disabled: !same, onclick: () => { close(); S.words = null; act('branch', { cid: f.id, aid: n.id, k, token: tid, nid: id() }); } }, el('span', null, s.trim() || JSON.stringify(s).slice(1, -1)), el('small', null, `${Math.max(1, Math.round(q * 100))}%`))),
-      el('p', { class: 'dim' }, same ? 'Pick one to continue from there as a new version.' : S.view.busy ? 'You can pick one when the current answer is finished.' : 'To continue from another word, switch back to the model that wrote this.'))) }, show));
+      el('p', { class: 'dim' }, same ? 'Pick one to continue from there as a new version.' : 'To continue from another word, switch back to the model that wrote this.'))) }, show));
   });
   return el('div', null, el('p', { class: 'dim' }, 'Darker words were less certain. That can be a fact to check, or just one of several good words.'), box);
 }
@@ -408,11 +409,6 @@ function choices(f, n) {
 function drawAsk() { const ph = !S.on ? 'raidllm stopped on this computer' : 'Ask anything'; if ($('ask').placeholder !== ph) $('ask').placeholder = ph; }
 function drawTools() {
   const v = S.view, f = S.cur && S.full.get(S.cur), p = f ? path(f) : [], b = p.find(n => n.state === 'busy' || n.state === 'queued'), typed = $('ask').value.trim() || S.files.length;
-  const conv = S.cur && S.chats.get(S.cur), group = conv ? !conv.owner : !!S.shared;
-  once('sees', [group, !!conv], () => {
-    $('who-sees').replaceChildren(icon(group ? 'people' : 'lock'), group ? 'Group' : 'Private');
-    $('who-sees').title = group ? 'Everyone in the group can read this conversation.' : 'Only you can open what is stored of this conversation.';
-  });
   once('tools', [!!v.model?.thinks, think, taste], () => {
     $('think').hidden = !v.model?.thinks; $('think').setAttribute('aria-pressed', think); $('think').replaceChildren(icon('bulb'), 'Think first'); $('think').title = 'Reasons before answering. Better for hard questions, but slower.';
     $('taste').replaceChildren(TASTE[taste][0], icon('drop'));
@@ -427,9 +423,9 @@ function status(p) { const n = p.at(-1), t = n?.role === 'assistant' ? { done: '
 function post(cid, parent, text, files) {
   const c = cid || id(), uid = id(), aid = id(), t = Date.now() / 1000; (S.sent ||= new Set()).add(c);
   bottom(true);
-  return act('send', { cid: c, shared: !cid && !!S.shared, parent, uid, aid, text, files: files || [], taste, think: think && !!S.view.model?.thinks }).then(ok => {
+  return act('send', { cid: c, parent, uid, aid, text, files: files || [], taste, think: think && !!S.view.model?.thinks }).then(ok => {
     if (!ok) return false;
-    if (!cid) { S.cur = c; store.set('cur', c); S.shared = false; }
+    if (!cid) { S.cur = c; store.set('cur', c); }
     if (!S.full.has(c)) S.full.set(c, { id: c, leaf: aid, nodes: { [uid]: { id: uid, parent, role: 'user', text, files, at: t, state: 'done' }, [aid]: { id: aid, parent: uid, role: 'assistant', text: '', at: t, state: 'queued' } } });
     draw(); setTimeout(() => bottom(true), 60); return true;
   });
@@ -457,15 +453,16 @@ async function take(list) {
 // ---------------------------------------------------------------- panels, menus, dialogs
 function drawPanel() {
   const v = S.view, m = S.mine, r = v.risk, t = x => new Date(x * 1000).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-  const facts = !r ? [] : [r.lost.length ? `If ${or(r.lost)} leaves, answers wait until there is enough memory again.` : r.slow.length ? `If ${or(r.slow)} leaves, the conversation is read again first, which takes longer.` : devs().length > 1 && !r.sole?.length && 'Any one of the others can leave in the middle of an answer.',
+  const facts = !r ? [] : [r.lost.length ? `If ${or(r.lost)} leaves, answers wait until there is enough memory again.` : r.slow.length ? `If ${or(r.slow)} leaves, the conversations are read again first, which takes longer.` : devs().length > 1 && !r.sole?.length && 'Any one of the others can leave in the middle of an answer.',
     r.sole?.length && `Copying the experts: ${Math.round(100 * r.copied)}% are on two computers. Until all are, ${and(r.sole)} should stay.`,
     r.disk > 0 && `${Math.round(100 * r.disk)}% of the experts fit in nobody's memory and are read from disk, which is slower.`,
-    r.able.length ? (r.short ? `If ${v.leader.name} leaves, ${or(r.able)} keeps the conversation but needs more memory to answer.` : `If ${v.leader.name} leaves, ${or(r.able)} takes over${r.reread ? ' after reading the conversation again' : ''}.`) : `${v.leader?.name} has to stay on for now: no other computer has a full copy and memory to spare.`].filter(Boolean);
+    r.able.length ? (r.short ? `If ${v.leader.name} leaves, ${or(r.able)} takes over but needs more memory to answer.` : `If ${v.leader.name} leaves, ${or(r.able)} takes over${r.reread ? ' after reading the conversations again' : ''}.`) : `${v.leader?.name} has to stay on for now: no other computer has a full copy and memory to spare.`].filter(Boolean);
   $('panel').replaceChildren(el('header', null, el('h2', null, 'Your computers'), btn('close', 'Close', () => togglePanel(false))),
     el('div', { class: 'in' }, devs().map(d => el('section', { class: 'pc' }, el('i', { class: 'dot ' + colour(d.uid) }), el('div', null, el('strong', null, nameOf(d)), el('p', null, d.failed ? `Cannot help: ${d.failed}.` : d.hi > d.lo ? `Layers ${d.lo + 1} to ${d.hi}.${d.experts == null ? ` Room for ${d.cap}.` : ` Holds ${Math.round(100 * d.experts)}% of the experts.`}` : d.experts ? `Holds ${Math.round(100 * d.experts)}% of the experts.` : d.cap ? 'Standing by.' : d.got != null ? `Receiving the model, ${Math.round(100 * d.got)}%.` : 'Getting ready.'),
       el('p', { class: 'dim' }, [d.lead ? 'Leads the group' : d.able ? 'Ready to take over' : null, d.hi > d.lo && (d.heirs.length ? `copies on ${and(d.heirs.map(h => devs().find(x => x.uid === h[0])?.name || '?'))}` : 'no room for copies elsewhere'), !d.direct && 'sends through the leader'].filter(Boolean).join(', ').replace(/^./, c => c.toUpperCase()))),
-      m.original && m.lead && m.paired?.includes(d.name) && btn('trash', `Remove ${d.name}`, async () => { if (await sure(`Remove ${d.name}?`, 'It stops helping at once and has to be paired again to return. Conversations already stored on it stay there.', 'Remove')) act('remove', { name: d.name }); }))),
+      m.original && m.lead && m.paired?.includes(d.name) && btn('trash', `Remove ${d.name}`, async () => { if (await sure(`Remove ${d.name}?`, 'It stops helping at once and has to be paired again to return.', 'Remove')) act('remove', { name: d.name }); }))),
       !m.lead && el('button', { type: 'button', class: 'wide', disabled: !m.able, onclick: () => act('here') }, icon('move'), m.able ? `Let ${m.name} lead` : `${m.name} cannot lead yet`),
+      v.lanes && v.model && [el('h3', null, 'Answers'), el('p', null, v.many ? `Room for ${many(v.lanes, 'answer')} at the same time.` : 'One person at a time.', v.busy > 0 && ` ${many(v.busy, 'answer')} being written${v.waiting ? `, ${num(v.waiting)} waiting` : ''}.`)],
       el('h3', null, 'If one leaves'), facts.map(x => el('p', null, x)),
       m.code && pairing(),
       el('h3', null, 'What happened'), v.events?.length ? el('ol', { class: 'log' }, [...v.events].reverse().slice(0, 30).map(e => el('li', null, el('time', null, t(e.at)), e.text))) : el('p', { class: 'dim' }, 'Nothing yet.')));
@@ -514,33 +511,14 @@ setInterval(() => {
   if (!a && askBox) { askBox.remove(); askBox = null; }
   if (a && !askBox) {
     const say = x => { act('allow', { answer: x }); };
-    askBox = el('dialog', { class: 'small', 'aria-label': 'A computer wants to join' }, el('h2', null, `Let ${a.name} join?`), el('p', null, `It entered the right code from ${a.ip}. A computer you let in helps with the work and keeps a copy of all your conversations, so only allow computers you trust.`),
+    askBox = el('dialog', { class: 'small', 'aria-label': 'A computer wants to join' }, el('h2', null, `Let ${a.name} join?`), el('p', null, `It entered the right code from ${a.ip}. A computer you let in lends its memory and gets its own page. Your conversations stay on this computer. While it computes, or leads, it handles parts of what is being answered, so only allow computers you trust.`),
       el('div', { class: 'end' }, el('button', { type: 'button', onclick: () => say('no') }, 'Refuse'), el('button', { type: 'button', onclick: () => say('once') }, 'Only this time'), el('button', { type: 'button', class: 'main', onclick: () => say('yes') }, 'Allow')));
     askBox.addEventListener('cancel', e => e.preventDefault()); document.body.append(askBox); askBox.showModal();
   }
 }, 200);
 
 function chatMenu(at, c) {
-  menu(at, [['pin', c.pin ? 'Unpin' : 'Pin', () => act('pin', { cid: c.id, pin: !c.pin })], ['edit', 'Rename', () => rename(c)], c.owner && ['people', 'Share with the group', () => share(c)], ['save', 'Save as text', () => exportChat(c, false)], ['save', 'Save with all versions', () => exportChat(c, true)], ['trash', 'Delete', () => remove(c)]]);
-}
-async function share(c) {
-  if (!await sure('Share with the group?', `Everyone in the group will be able to read “${c.title || 'this conversation'}”, and to continue, rename or delete it. This cannot be taken back.`, 'Share')) return;
-  const to = id(); if (await act('share', { cid: c.id, nid: to })) { if (S.cur === c.id) { S.cur = to; store.set('cur', to); } toast('Shared with the group.'); if (S.chats.has(to)) open(to); }
-}
-function whoSees() {
-  const c = S.cur && S.chats.get(S.cur);
-  if (c?.owner) return share(c);
-  if (c) return toast('Everyone in the group can read this conversation. Start a new one for something private.');
-  S.shared = !S.shared; drawTools();
-}
-async function showKey() {
-  const k = await call('/key').catch(e => toast(e.message)); if (!k) return;
-  const i = el('input', { type: 'text', id: 'other', autocomplete: 'off', spellcheck: 'false' });
-  const use = async () => { if (i.value.trim() && await act('key', { words: i.value })) location.reload(); };
-  sheet('Your key', el('p', null, 'Whoever has this key can open your private conversations. Without it nobody can, and nobody can replace it. Write it down and keep it somewhere safe, in case this computer is lost.'),
-    el('p', { class: 'key' }, k.words), el('div', { class: 'end' }, el('button', { type: 'button', onclick: () => copy(k.words) }, 'Copy')),
-    el('h3', null, 'Use your key from another computer'), el('label', { for: 'other', class: 'dim' }, 'Your private conversations are then open here too.'), i,
-    el('div', { class: 'end' }, el('button', { type: 'button', class: 'main', onclick: use }, 'Use this key')));
+  menu(at, [['pin', c.pin ? 'Unpin' : 'Pin', () => act('pin', { cid: c.id, pin: !c.pin })], ['edit', 'Rename', () => rename(c)], ['save', 'Save as text', () => exportChat(c, false)], ['save', 'Save with all versions', () => exportChat(c, true)], ['trash', 'Delete', () => remove(c)]]);
 }
 function rename(c) {
   const i = el('input', { type: 'text', 'aria-label': 'Title', maxlength: '120' }); i.value = c.title || '';
@@ -552,7 +530,7 @@ function remove(c) {
   if (S.cur === c.id) fresh();
   const drop = () => { hiding.delete(c.id); drawn.list = null; act('drop', { cid: c.id }); };
   hiding.set(c.id, setTimeout(drop, 6000)); drawn.list = null; draw();
-  toast(c.owner ? 'Deleted.' : 'Deleted for everyone in the group.', () => { clearTimeout(hiding.get(c.id)); hiding.delete(c.id); drawn.list = null; draw(); });
+  toast('Deleted.', () => { clearTimeout(hiding.get(c.id)); hiding.delete(c.id); drawn.list = null; draw(); });
 }
 addEventListener('pagehide', () => { for (const [cid, t] of hiding) { clearTimeout(t); fetch('/do', { method: 'POST', keepalive: true, headers: { 'X-Raidllm-Key': key, 'Content-Type': 'application/json' }, body: JSON.stringify({ do: 'drop', cid }) }); } });
 function save(name, text) { const u = URL.createObjectURL(new Blob([text], { type: 'text/plain;charset=utf-8' })), a = el('a', { href: u, download: name }); a.click(); setTimeout(() => URL.revokeObjectURL(u), 1000); }
@@ -574,14 +552,15 @@ function speak(t) { if (speechSynthesis.speaking) return speechSynthesis.cancel(
 
 function settings() {
   const t = el('textarea', { rows: 6, id: 'rules', maxlength: '4000', placeholder: 'For example: Keep answers short. I am a student in Lagos. Use metric units.' }); t.value = S.settings;
-  sheet('Settings', el('label', { for: 'rules' }, el('strong', null, 'Instructions for your private conversations')), t, el('p', { class: 'dim' }, 'The model reads this before each of your private conversations. It is stored encrypted, just like them.'),
+  sheet('Settings', el('label', { for: 'rules' }, el('strong', null, 'Instructions for your conversations')), t, el('p', { class: 'dim' }, 'The model reads this before each of your conversations. Only yours: everyone else has their own.'),
     el('div', { class: 'end' }, el('button', { type: 'button', class: 'main', onclick: () => { act('settings', { text: t.value }); dialog.close(); toast('Saved.'); } }, 'Save')),
+    S.mine.lead && [el('h3', null, 'When several people ask'), el('div', { class: 'seg3', role: 'group', 'aria-label': 'When several people ask' }, [[true, 'Answer everyone at once'], [false, 'One person at a time']].map(([k, l]) => el('button', { type: 'button', 'aria-pressed': String(!!S.view.many === k), onclick: e => { act('many', { on: k }); for (const b of e.currentTarget.parentNode.children) b.setAttribute('aria-pressed', String(b === e.currentTarget)); } }, l))),
+      el('p', { class: 'dim' }, 'At once, questions are answered side by side while there is room, and the computers do more in total. One at a time, each answer is written faster, and the others wait for their turn. You decide this because this computer leads.')],
     el('h3', null, 'Look'), el('div', { class: 'seg3', role: 'group', 'aria-label': 'Look' }, [['', 'As the system'], ['light', 'Light'], ['dark', 'Dark']].map(([k, l]) => el('button', { type: 'button', 'aria-pressed': String(store.get('look', '') === k), onclick: e => { store.set('look', k); look(); for (const b of e.currentTarget.parentNode.children) b.setAttribute('aria-pressed', String(b === e.currentTarget)); } }, l))),
     el('h3', null, 'Shortcuts'), el('dl', null, [['New conversation', 'Ctrl Shift O'], ['Find or do anything', 'Ctrl K'], ['Your computers', 'Ctrl .'], ['Stop the answer', 'Esc'], ['New line', 'Shift Enter']].map(([a, b]) => [el('dt', null, a), el('dd', null, b)])),
-    el('h3', null, 'Who can read what'),
-    el('p', { class: 'dim' }, 'A private conversation is stored on every computer of the group, so that it survives, but encrypted: only your key opens it. The computer that leads has to see your question while it answers, and the others that compute could work out much of it with special tools. So use a group you trust, and keep real secrets out of it.'),
-    el('p', { class: 'dim' }, S.mine.kept === false ? 'This computer was let in only once, so it keeps nothing on disk, and your key is gone when raidllm stops. Write it down first if you want to read these conversations again.' : 'Everything stays in the folder .raidllm of these computers. Nothing is sent anywhere else.'),
-    el('div', { class: 'end' }, el('button', { type: 'button', onclick: showKey }, 'Show my key')),
+    el('h3', null, 'Your conversations'),
+    el('p', { class: 'dim' }, S.mine.kept === false ? 'This computer was let in only once, so it writes nothing to disk. Your conversations are gone when raidllm stops.' : 'They are saved on this computer only, in the folder .raidllm/my-chats. No other computer gets a copy, so if this one is lost, they are lost. You can save any of them as a file.'),
+    el('p', { class: 'dim' }, 'To answer you, the leading computer reads your question and keeps it in memory, not on disk, until about ten minutes after the answer. The others only handle numbers, but with special tools much could be worked out from those. So use a group you trust.'),
     el('p', { class: 'dim' }, 'raidllm is made by Abdulrahman Musa and Claude. MIT License.'));
 }
 const look = () => { const k = store.get('look', ''); k ? document.documentElement.dataset.theme = k : delete document.documentElement.dataset.theme; }; look();
@@ -611,7 +590,6 @@ const side = on => { if (innerWidth <= 860) { $('app').classList.toggle('side-on
 if (!store.get('side', true)) $('app').classList.add('no-side');
 $('menu').onclick = () => side(true); $('shut').onclick = () => side(false); $('veil').onclick = () => side(false);
 $('new').onclick = fresh; $('who').onclick = settings; $('strip').onclick = () => togglePanel($('panel').hidden || $('panel').dataset.kind !== 'pc'); $('model').onclick = pickModel; $('down').onclick = () => bottom(true);
-$('who-sees').onclick = whoSees;
 $('more').onclick = e => S.cur && chatMenu(e.currentTarget, S.chats.get(S.cur));
 $('think').onclick = () => { think = !think; store.set('think', think); drawTools(); };
 $('taste').onclick = e => menu(e.currentTarget, Object.entries(TASTE).map(([k, [l, n]]) => ['blank', l, () => { taste = k; store.set('taste', k); drawTools(); }, n, k === taste]));
@@ -624,7 +602,7 @@ let seek; $('find').oninput = e => { clearTimeout(seek); const q = e.target.valu
 addEventListener('keydown', e => {
   const c = e.ctrlKey || e.metaKey, k = e.key.toLowerCase();
   if (c && k === 'k') { e.preventDefault(); palette(); } else if (c && e.shiftKey && k === 'o') { e.preventDefault(); fresh(); } else if (c && k === '.') { e.preventDefault(); togglePanel(); }
-  else if (e.key === 'Escape') { if (popped) { const b = popped.back; close(); b?.focus?.(); } else if (!document.querySelector('dialog[open]')) { const b = S.view.busy; if (b && b.cid === S.cur) act('stop', { cid: b.cid, aid: b.nid }); else if (!$('panel').hidden) togglePanel(false); } }
+  else if (e.key === 'Escape') { if (popped) { const b = popped.back; close(); b?.focus?.(); } else if (!document.querySelector('dialog[open]')) { const f = S.cur && S.full.get(S.cur), b = f && path(f).find(n => n.state === 'busy' || n.state === 'queued'); if (b) act('stop', { cid: S.cur, aid: b.id }); else if (!$('panel').hidden) togglePanel(false); } }
 });
 let drag = 0; addEventListener('dragenter', e => { if (e.dataTransfer?.types.includes('Files')) { drag++; $('drop').hidden = false; } }); addEventListener('dragleave', () => { if (--drag <= 0) { drag = 0; $('drop').hidden = true; } }); addEventListener('dragover', e => e.preventDefault()); addEventListener('drop', e => { e.preventDefault(); drag = 0; $('drop').hidden = true; if (e.dataTransfer.files.length && ready()) take(e.dataTransfer.files); });
 new ResizeObserver(() => { document.querySelector('.hero')?.draw(); drawCable(); bottom(); }).observe($('sheet')); addEventListener('resize', grow);

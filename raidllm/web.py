@@ -1,8 +1,9 @@
-"""The chat page. Every computer serves it, to itself only, and all show the same.
+"""The chat page. Every computer serves it, to itself only. It shows the conversations of
+that computer, which nobody else gets, and the state of the group, which is the same for all.
 
-Whoever leads sends what the pages need to the others over the existing encrypted
-connections. So when the leader is lost, the page on another computer stays open
-and carries on; it only learns that someone else leads now.
+Whoever leads sends the state to the others over the existing encrypted connections. So
+when the leader is lost, the page on another computer stays open and carries on; it only
+learns that someone else leads now.
 
 The server listens on 127.0.0.1. Other programs and web sites on this computer
 cannot use it without the key, which is part of the address that raidllm prints.
@@ -10,7 +11,8 @@ cannot use it without the key, which is part of the address that raidllm prints.
 import errno, hmac, json, os, queue, secrets, sys, threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import parse_qs, urlsplit
-from . import pair, private
+from . import pair
+from .chats import RULES
 
 PORT = int(os.environ.get("RAIDLLM_PAGE_PORT", 7422))
 HERE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "page")
@@ -18,7 +20,7 @@ FILES = {"/": ("index.html", "text/html"), "/app.js": ("app.js", "text/javascrip
          "/text.js": ("text.js", "text/javascript"), "/app.css": ("app.css", "text/css"),
          "/icon.svg": ("icon.svg", "image/svg+xml"),
          **{f"/fonts/{f}.woff2": (f"fonts/{f}.woff2", "font/woff2") for f in ("b612", "b612-bold", "atkinson-mono")}}
-RULES = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; "
+POLICY = ("default-src 'none'; script-src 'self'; style-src 'self'; img-src 'self' data: blob:; connect-src 'self'; font-src 'self'; "
          "frame-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'")
 # Programs written by the model run in here: no network, no access to the page.
 FRAME = (b"<!doctype html><meta charset=utf-8><script>addEventListener('message',e=>{if(e.source!==parent)return;"
@@ -31,14 +33,13 @@ class Hub:
     """What the pages on this computer show."""
 
     def __init__(self, chats, **mine):
-        self.chats, self.mine, self.view, self.live = chats, mine, {}, None
+        self.chats, self.mine, self.view, self.live = chats, mine, {}, {}     # live: answers being written
         self.subs, self.lock = [], threading.RLock()
         self.act = lambda a: dict(error="Still starting.")
-        self.key = lambda: None               # the owner's secret key, for paper
         self.far = None                       # leading: how to reach the pages on other computers
         chats.on_change = self.changed
 
-    def _emit(self, ev, far=True):
+    def _emit(self, ev):
         with self.lock:
             for q in list(self.subs):
                 try:
@@ -46,83 +47,45 @@ class Hub:
                 except queue.Full:            # a page that sleeps: it reconnects and starts afresh
                     self.subs.remove(q)
                     q.dead = True
-        if far and self.far:
-            self.far(dict(t="page", ev=ev))
 
     def changed(self, patch):
-        mine = self.chats.shown(patch)
-        if mine and patch["id"] == self.chats.rules:
-            self._emit(dict(t="chat", chat=dict(mine, id="settings")), far=False)
-        elif mine and patch["id"] != "settings":
-            self._emit(dict(t="chat", chat=mine), far=False)
-        if self.far:
-            self.far(dict(t="chat", chat=patch))
+        self._emit(dict(t="chat", chat=patch))
 
     def set_view(self, view):
         if view != self.view:
             self.view = view
             self._emit(dict(t="view", view=view))
+            if self.far:
+                self.far(dict(t="page", ev=dict(t="view", view=view)))
 
     def set_mine(self, **kw):
         new = dict(self.mine, **kw)
         if new != self.mine:
             self.mine = new
-            self._emit(dict(t="mine", mine=new), far=False)
+            self._emit(dict(t="mine", mine=new))
 
-    def say(self, cid, nid, off, add, key=None):
-        """Part of an answer: text from position off on is replaced by add. key: for a
-        private one; only its owner can make the same key and read along."""
+    def say(self, cid, nid, off, add, text):
+        """Part of an answer: text from position off on is replaced by add."""
         with self.lock:
-            old = self.live["text"] if self.live and self.live["nid"] == nid else ""
-            self.live = dict(cid=cid, nid=nid, text=old[:off] + add, key=key)
-            ev = dict(t="live", cid=cid, nid=nid, off=off, add=add)
-            if self.chats.mine(cid):
-                self._emit(ev, far=not key)
-            if key and self.far:
-                self.far(dict(t="page", ev=self._sealed(ev, key)))
+            self.live[nid] = cid, text
+            self._emit(dict(t="live", cid=cid, nid=nid, off=off, add=add))
 
-    @staticmethod
-    def _sealed(ev, key):
-        return dict(t="live", cid=ev["cid"], nid=ev["nid"], box=private.lock(bytes.fromhex(key), [ev["off"], ev["add"]], ev["nid"]))
-
-    def silent(self):
-        self.live = None
+    def silent(self, nid):
+        self.live.pop(nid, None)
 
     def heard(self, ev):
         """Following: an event from the leader."""
         if ev["t"] == "view":
             self.set_view(ev["view"])
-            if not ev["view"].get("busy"):
-                self.live = None
-        elif ev["t"] == "live" and "box" in ev:
-            c, p = self.chats.d.get(ev["cid"]) or {}, self.chats.person
-            if c.get("owner") in p.by:
-                key = p.live(c["owner"], ev["cid"], ev["nid"])
-                x = private.unlock(key, ev["box"], ev["nid"])
-                if x:
-                    self.say(ev["cid"], ev["nid"], *x, key.hex())
-        elif ev["t"] == "live":
-            self.say(ev["cid"], ev["nid"], ev["off"], ev["add"])
         elif ev["t"] == "note":
             self._emit(ev)
-
-    def catch_up(self, far=False):
-        """What a page needs that has just opened (or a computer that just joined)."""
-        out, x = [dict(t="view", view=self.view)], self.live
-        if x:
-            ev = dict(t="live", cid=x["cid"], nid=x["nid"], off=0, add=x["text"])
-            if far and x.get("key"):
-                out.append(self._sealed(ev, x["key"]))
-            elif far or self.chats.mine(x["cid"]):
-                out.append(ev)
-        return out
 
     def subscribe(self):
         q = queue.Queue(5000)
         q.dead = False
         with self.lock:
-            for ev in [dict(t="hello", chats=self.chats.list(), mine=self.mine, settings=self.chats.full(self.chats.rules))] \
-                    + self.catch_up():
+            for ev in [dict(t="hello", chats=self.chats.list(), mine=self.mine, settings=self.chats.full(RULES)), dict(t="view", view=self.view)] \
+                    + [dict(t="live", cid=c, nid=n, off=0, add=x) for n, (c, x) in self.live.items()]:
                 q.put(ev)
             self.subs.append(q)
         return q
@@ -179,7 +142,7 @@ class Page:
         self.http.server_close()
 
     # ---- answering
-    def _head(self, r, code, kind, size=None, rules=RULES):
+    def _head(self, r, code, kind, size=None, rules=POLICY):
         r.send_response(code)
         r.send_header("Content-Type", kind + ("" if kind.startswith("font") else "; charset=utf-8"))
         if size is not None:
@@ -229,8 +192,6 @@ class Page:
         elif u.path.startswith("/chat/"):
             c = self.hub.chats.full(u.path[6:])
             self._send(r, 200 if c else 404, c or dict(error="That conversation is gone."))
-        elif u.path == "/key":
-            self._send(r, 200, dict(words=self.hub.key()))
         elif u.path == "/search":
             self._send(r, 200, self.hub.chats.search(parse_qs(u.query).get("q", [""])[0][:200]))
         else:

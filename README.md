@@ -3,7 +3,10 @@
 Run one language model across your own computers. Their memory is combined, so a
 model too big for any one of them can run on all of them together. If one of them
 disappears in the middle of an answer, the others carry on from the same word. That
-includes the one you are typing on: another computer takes over and finishes.
+includes the one that leads: another computer takes over.
+
+Everyone in the group can ask at the same time, each on their own computer. Your
+conversations stay on the computer you typed them on, and nobody else sees them.
 
 ![The chat page. The main computer was killed in the middle of this answer, and a mark shows the word where another one carried on.](docs/page.png)
 
@@ -51,12 +54,11 @@ computer. The main computer downloads the model and passes it on to the others.
 
 ### The chat page
 
-Every computer has the page. When the main computer is lost, the page on the computer
-beside you stays open and the answer continues in it.
+Every computer has its own page, for the person at it. When the main computer is lost, the
+pages on the others stay open and their answers continue.
 
-- **Private or for the group.** A new conversation is private: it is stored encrypted, and
-  only your key opens it. Press `Private` below the message box to make it one that
-  everyone in the group can read, live. A private one can be shared later.
+- **Only yours.** The page shows the conversations typed on this computer, and no others.
+  There is nothing to set up and nothing to share.
 - Answers with headings, tables, code and formulas; stop, continue, answer again.
 - Edit a question or ask for another answer: old versions are kept, and you switch
   between them.
@@ -64,7 +66,7 @@ beside you stays open and the answer continues in it.
 - Add text files by button, by dropping them on the page or by pasting a long text.
 - Web pages, drawings and JavaScript written by the model run beside the chat, shut
   off from the internet, your files and the page.
-- Search, pin, rename, save, delete; instructions for your private conversations; light and
+- Search, pin, rename, save, delete; your own instructions for the model; light and
   dark; works on a small screen. `Ctrl K` finds or does anything.
 
 And what you can only do here:
@@ -82,6 +84,34 @@ And what you can only do here:
 The page is served to its own computer only, at `127.0.0.1`. Other computers cannot
 open it; they have their own.
 
+### Many at once, or one at a time
+
+By default everybody who asks gets an answer at the same time, up to eight. raidllm works out
+how many fit without needing more computers or making the group easier to break. If all
+places are taken, the page says how many questions are before yours.
+
+The computer that leads can change this in its settings, with `/one` and `/many` in its
+window, or with `raidllm start --one-at-a-time`. Then one person has the model and the others
+wait for their turn.
+
+Which is better? With SmolLM2 1.7B on three simulated computers of one test machine:
+
+| Answers at the same time | Tokens a second, all together | For each |
+|---|---|---|
+| 1 | 6.5 | 6.5 |
+| 2 | 8.3 | 4.2 |
+| 4 | 15.7 | 3.9 |
+| 8 | 29.3 | 3.7 |
+
+A token is about three quarters of an English word.
+
+So with eight people asking, the group gets over four times as much done, while each single
+answer is written a little more than half as fast. When all eight ask in the same moment, the
+last one waits 12 to 15 seconds for the first word, because every question has to be read first. Every answer has exactly the same words as if it had been alone.
+
+If memory runs short because computers left, raidllm makes room for fewer answers before it
+stops. Those that lost their place wait for a new one, and go on where they were.
+
 ### In the window
 
 | Command | What it does |
@@ -91,22 +121,22 @@ open it; they have their own.
 | `/code` | show the code again, to add a computer at any time |
 | `/remove NAME` | forget a computer and disconnect it now |
 | `/new` | start a new conversation |
+| `/one`, `/many` | one person at a time, or everyone at once |
 | `/quit` | stop |
 
 On the other computers you can type:
 
 | Command | What it does |
 |---|---|
-| `/here` | move the chat to this computer, even in the middle of an answer |
+| `/here` | let this computer lead, even in the middle of an answer |
 | `/devices` | who holds what |
 | `/quit` | stop helping |
 
 `/quit` on the main computer ends the session for everyone. If it is closed, crashes,
 sleeps or loses its network instead, another computer takes over. When it is back, run
-`raidllm start` there as usual: it joins as a helper, and `/here` takes the chat back.
+`raidllm start` there as usual: it joins as a helper, and `/here` takes the lead back.
 
-What you type in the window is private too. Start with `raidllm start --shared` to make it
-readable for the group.
+What you type in a window is on the page of the same computer, and nowhere else.
 
 `raidllm forget`, on another computer, makes it forget the main ones it knows.
 
@@ -138,7 +168,7 @@ raidllm plan --measure
 
 **raidllm can plan the DeepSeek models but not run them yet.** It runs the ones in the
 table below. "All together" is what the laptops could do if they always had enough to do;
-raidllm itself still writes one answer at a time.
+raidllm itself writes at most eight answers at a time.
 The estimate was checked against eleven real laptops running a model of 975 billion
 numbers ([Cascadia](https://arxiv.org/abs/2610.07219)): it came within 8% of their measured
 speed. It says nothing about how long the first word takes after a long question.
@@ -198,29 +228,25 @@ never needs that much disk at once. It can be interrupted and continues later.
 - Anyone on the same network can see that a main computer is running, and its name.
 - A computer that takes over is recognised because the main one introduced it. It gets
   a separate key for each of the others and never learns their own keys.
-- Deleting a conversation deletes it on every paired computer, on those that are off as
-  soon as they connect again. A computer you remove keeps what it already had.
 - The chat page needs a key that is part of the address printed in the window. Other
   web sites and other users of the computer cannot use it without that key. The page
   loads nothing from the internet, and text from the model is never treated as HTML.
 
-### Private conversations
+### Your conversations
 
-Each person has a secret key, made on their own computer. A private conversation is sealed
-for that key (X25519, HKDF, ChaCha20-Poly1305) before it is stored, on your computer too.
-The others keep copies, so that it survives losing your computer, but cannot open them.
-They can see that it exists, when it was used and roughly how long it is, not its title.
+They are plain files in `~/.raidllm/my-chats` on the computer you typed them on, readable
+only by your user. No other computer gets a copy, a title or a list. Others see only how many
+answers are being written and how many wait.
 
+- If your computer is lost, so are its conversations. You can save any of them as a file.
 - When you ask something, only the computer that leads gets the text, over the encrypted
-  connection, in memory, for that one answer. The words come back sealed with a key that
-  only you and it have. Its page and its window do not show them.
-- The one computer that would take over gets the running answer as well. If both are lost,
-  your own computer asks again and the answer goes on.
-- Settings shows your key. **Write it down.** With it another computer opens your private
-  conversations. Without it nobody can, and nobody can replace it.
-- Nobody else can change, delete or open a private conversation.
-- Conversations for the group, and all from before version 0.6, are not encrypted on disk:
-  everyone in the group can read, change and delete them.
+  connection, in memory. Its page and its window do not show it, and it is not written to disk.
+- The computers that could take over get no words, only fingerprints that say which part of
+  the memory belongs to which conversation. If the leader is lost, your own computer asks
+  the next one, and the answer goes on.
+- A computer let in with `once` writes no conversations to disk at all.
+- Conversations from versions 0.5 and 0.6 are not shown any more. Their files were left
+  where they were, in `~/.raidllm/chats`.
 
 **What this cannot hide.** To answer a question, computers have to work on it. The one that
 leads has the words in memory while it answers and for up to ten minutes after, and the one
@@ -229,10 +255,9 @@ model, researchers
 [recovered 88% of the words](https://www.alphaxiv.org/abs/2503.09022) from such numbers.
 raidllm never shows or stores them, but someone who changes the program on their computer
 could read along. The memory of the running conversation is also copied to a hidden file on
-its neighbours' disks, not encrypted, and removed with the session. So this protects you from curious eyes, and from
-whoever gets hold of another member's computer or disk. It does not protect you from a
-determined member of the group. On your own computer the key lies beside the conversations,
-in `~/.raidllm`; there your login and your disk encryption have to protect them.
+its neighbours' disks, not encrypted, and removed with the session. So this protects you
+from curious eyes. It does not protect you from a determined member of the group. On your
+own computer, your login and your disk encryption have to protect your conversations.
 Compute with people you trust, and keep real secrets for a model that fits on your own
 computer alone.
 
@@ -246,17 +271,16 @@ the neighbours have no room, the layers are split again and the conversation is 
 again, which takes longer. If the model no longer fits at all, the answer waits until
 a computer returns. Computers that come back, or join late, are added while it runs.
 
-**The main computer** is special in only a few ways: it has the text of the
-conversation, the list of who holds what, and the first and last step of the model.
-Every other computer keeps a live copy of all three, so leading is a role that can
-move. When the main one goes silent the others all go through the same list in the
+**The main computer** is special in only a few ways: it has the text of the running
+answers, the list of who holds what, and the first and last step of the model. The others
+have a live copy of the last two, and each person's own computer has the text, so leading is
+a role that can move. When the main one goes silent the others all go through the same list in the
 same order, so they agree on the next one without a vote. They keep their layers and
 memory while doing so, and the unfinished answer continues on the page of whoever asked.
 
 If the network splits, both halves may carry on. When they meet again the half with
-more computers keeps the chat, and the other joins it. Conversations are kept as trees
-to which messages are only ever added, so whatever both halves wrote is merged and
-nothing is lost.
+more computers keeps the lead, and the other joins it. Conversations are not affected: they
+were never anywhere but on their own computers.
 
 Chance does not get in the way. When an answer may vary, the dice for each word are
 worked out from the answer's own number and the position of the word. Every computer
@@ -277,8 +301,10 @@ load, for example after a loss.
 - Reading a long text is slower than with uncompressed weights.
 - With an expert model, a loss before the first copies are finished can leave holes. The
   answer then waits until that computer is back.
-- Text only: no pictures, no PDFs, no search on the web. One answer is written at a
-  time; other questions wait for their turn.
+- Text only: no pictures, no PDFs, no search on the web.
+- With several answers at once, the trick that makes a single answer faster (a small model
+  guesses the next words) is off.
+- What the main computer itself had asked stops when it is lost. `Continue` finishes it later.
 - Balanced and lively answers are somewhat slower than exact ones, because the small
   model guesses the next words right less often.
 - The page remembers which words the model was unsure of, not whether it was right. A
@@ -316,7 +342,11 @@ RAIDLLM_HOME=~/.raidllm python tests/page.py lost
 ```
 
 ```bash
-RAIDLLM_HOME=~/.raidllm python tests/page.py private
+RAIDLLM_HOME=~/.raidllm python tests/page.py many
+```
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/page.py own
 ```
 
 The tests for expert models use a small stand-in, made from SmolLM2 135M:

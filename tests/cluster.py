@@ -8,7 +8,9 @@ usage: RAIDLLM_HOME=... [MODEL=qwen3-8b] python tests/cluster.py SCENARIO
   two      two of three devices vanish at once
   memory   too few devices remain; one returns and the answer continues
   varied   answers with chance in them: the same with and without guessing ahead and after a loss; stopping; odds
-  speed    tokens per second by mode"""
+  speed    tokens per second by mode
+  many     LANES conversations at once: how fast together, and the same words as when each is alone (FAST=1: only how fast)
+  manykill the same, and a device is killed while all of them are being answered"""
 import json, os, random, signal, subprocess, sys, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -35,7 +37,7 @@ trusted = pair.Trusted(); uid = trusted.d["cluster"]
 door = Door(uid, "Main", uid, trusted=trusted)
 h = Head(door, ctx=1536, say=lambda s: print("  note:", s, flush=True))
 h.open(); beacon = pair.announce(h.port, FIND, h.beacon)
-T0 = time.monotonic(); h.use(MODEL); print(f"main loaded {MODEL} in {time.monotonic() - T0:.1f}s", flush=True)
+T0 = time.monotonic(); h.use(MODEL, 1 if what == 'memory' else int(os.environ.get('LANES', 4))); print(f"main loaded {MODEL} in {time.monotonic() - T0:.1f}s", flush=True)
 procs = {}
 
 def device(name, core, **env):
@@ -56,6 +58,7 @@ def layout(): return [(d.name, d.lo, d.hi) for d in h.devs]
 def rnd(e): return {k: round(v, 2) if isinstance(v, float) else v for k, v in e.items()}
 def prompt(q, pad=0): return tok.encode("<|im_start|>user\n" + "The market opens at dawn. " * pad + q + "<|im_end|>\n<|im_start|>assistant\n" + fetch.CATALOG[MODEL]["prefix"]).ids
 
+signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped from outside"))      # so that the devices are stopped as well
 try:
     cap = {"RAIDLLM_RAM_GB": "1.75"} if what == "memory" else {}
     for i, n in enumerate("ABC"): device(n, i + 1, **cap)
@@ -63,41 +66,72 @@ try:
     h.begin(); print("layout", layout(), "direct", [d.direct for d in h.devs], flush=True)
     ids = prompt("Write an essay about markets.", 40)
     if what == "speed":
-        for mode, k in (("plain", 0), ("sync", 4), ("pipe", 3)):
+        for mode, k in (("plain", 0), ("pipe", 3)):
             n = s = 0
             for q in ("Write a short email asking a landlord to fix a leaking roof.", "Describe how vaccines train the immune system.",
                       "Write an SQL query that lists the five customers with the highest total orders, and explain it."):
-                o = h.generate(prompt(q), 40, mode=mode, k=k, eos=-1); n += len(o); s += h.t_end - h.t_start
+                o = h.generate(prompt(q), 40, mode=mode, k=k, eos=-1); n += len(o); s += h.lane.t_end - h.lane.t_first
             print(json.dumps(dict(mode=mode, tok_s=round(n / s, 2))), flush=True)
+    elif what in ("many", "manykill"):
+        qs = ["Write a short email asking a landlord to fix a leaking roof.", "Describe how vaccines train the immune system.", "Explain what a RAID array is.", "Tell a story about a lost dog in Lagos.",
+              "How do I cook jollof rice?", "Why is the sky blue?", "Give tips for a job interview.", "Describe a morning at a market."]
+        n, ps = int(os.environ.get("WORDS", 24)), [prompt(q, i % 3 * 6) for i, q in enumerate(qs[:len(h.lanes)])]; tastes = [None if i % 2 else (0.8, i) for i in range(len(ps))]
+        def together(k, hook=lambda: None):
+            for l in h.lanes: l.clear()
+            ls = [h.ask(ps[i], n, who=i, taste=tastes[i], eos=-1) for i in range(k)]; assert h.ask(ps[0], n) is None or k < len(h.lanes), "more than there is room for"
+            for l in h.lanes: l.on = l.on and l in ls
+            t, log = time.monotonic(), []
+            if os.environ.get("TRACE"):
+                send, take = h._send, h._take
+                h._send = lambda parts: (log.append((round(time.monotonic() - t, 2), ">", [(l.i, len(x), k) for l, x, k in parts])), send(parts))[1]
+                h._take = lambda segs, buf: (log.append((round(time.monotonic() - t, 2), "<", [(p // h.ctx, n, k) for p, n, _, k in segs])), take(segs, buf))[1]
+            while any(l.on for l in ls): hook(); h.step()
+            if log: h._send, h._take = send, take; print(*log[:int(os.environ["TRACE"])], sep="\n")
+            t0 = max(l.t_first for l in ls); words = sum(sum(x > t0 for x in l.stamps) for l in ls); t1 = min(l.t_end for l in ls); all_ = sum(sum(t0 < x <= t1 for x in l.stamps) for l in ls)
+            return [l.out for l in ls], dict(chats=k, words_s_together=round(all_ / max(t1 - t0, 1e-6), 2), each=round(all_ / max(t1 - t0, 1e-6) / k, 2), last_first_word=round(t0 - t, 2), whole=round(time.monotonic() - t, 1))
+        ref = [h.generate(p, n, eos=-1, mode="plain", taste=ta) for p, ta in zip(ps, tastes)] if not os.environ.get("FAST") else None
+        if what == "many":
+            for k in [int(x) for x in os.environ.get("CHATS", "1 2 4 8").split() if int(x) <= len(ps)]:
+                out, x = together(k); print(json.dumps(x), flush=True)
+                if ref: print("  same words as alone:", [a == b for a, b in zip(out, ref)], flush=True); assert out == ref[:k]
+            if not ref: raise SystemExit
+        else:
+            def die():
+                if min(len(l.T) - l.begin if l.on else 99 for l in h.lanes) >= 8 and not h.events and procs[h.devs[1].name].poll() is None: os.killpg(procs[h.devs[1].name].pid, signal.SIGKILL)
+            h.events = []; out, x = together(len(ps), die); assert h.events, "nobody died"; print(json.dumps(x), "same words:", [a == b for a, b in zip(out, ref)], flush=True)
+            for e in h.events: print("  event", json.dumps(rnd(e)), flush=True)
+            print("  longest pause", round(max(b - a for l in h.lanes for a, b in zip(l.stamps, l.stamps[1:])), 2), "s; layout", layout()); assert out == ref
+        again = h.generate(ps[0] + ref[0] + prompt("Shorter, please."), 8, who=0); print("  the next question of the first one found", h.lane.reused, "of", len(ps[0] + ref[0]), "tokens in memory"); assert h.lane.reused >= len(ps[0] + ref[0]) - 1
     elif what == "varied":
         q, n = prompt("Invent a name for a boat and tell its story."), 40
         def same(a, b): return next((i for i, (x, y) in enumerate(zip(a, b)) if x != y), len(a))
         a = h.generate(q, n, mode="plain", eos=-1, taste=(0.8, 7)); b = h.generate(q, n, eos=-1, taste=(0.8, 7), odds=True)
-        rate = h.stats["accepted"] / max(h.stats["guessed"], 1)
-        print(f"  plain and guessing ahead agree on {same(a, b)} of {n} words; {rate:.0%} of guesses used; one odds entry per word: {len(h.odds) == n}")
-        od = list(h.odds); x = h.generate(q, n, eos=-1, taste=(0.8, 8)); print(f"  another seed differs after {same(a, x)}"); assert same(a, x) < n
+        rate = h.lane.stats["accepted"] / max(h.lane.stats["guessed"], 1)
+        print(f"  plain and guessing ahead agree on {same(a, b)} of {n} words; {rate:.0%} of guesses used; one odds entry per word: {len(h.lane.odds) == n}")
+        od = list(h.lane.odds); x = h.generate(q, n, eos=-1, taste=(0.8, 8)); print(f"  another seed differs after {same(a, x)}"); assert same(a, x) < n
         print("  odds of the first words:", [(tok.decode([t]), p, [(tok.decode([i]), z) for i, z in alt]) for t, (p, alt) in list(zip(b, od))[:4]])
         def die(h):
-            if len(h.T) - len(q) >= 12 and procs[h.devs[1].name].poll() is None and not h.events: os.killpg(procs[h.devs[1].name].pid, signal.SIGKILL); time.sleep(.05)
+            if len(h.lane.T) - len(q) >= 12 and procs[h.devs[1].name].poll() is None and not h.events: os.killpg(procs[h.devs[1].name].pid, signal.SIGKILL); time.sleep(.05)
         c = h.generate(q, n, eos=-1, taste=(0.8, 7), hook=die); assert h.events, "nobody died"
         print(f"  after a loss in the middle {same(a, c)} of {n} words agree")
-        def halt(h): h.halt = len(h.T) - len(q) >= 10
+        def halt(h): h.lane.halt = len(h.lane.T) - len(q) >= 10
         o = h.generate(q, n, eos=-1, hook=halt); assert 10 <= len(o) < 20, len(o)
         long = prompt("What is that?", 180); t = time.monotonic(); at = []
         def tick():
-            if h.reading: at.append(h.reading); h.halt = h.reading[0] > 200
-        h.tick = tick; o = h.generate(long, n, eos=-1); h.tick = lambda: None
-        print(f"  stopped while reading a text of {len(long)} tokens after {time.monotonic() - t:.1f}s, {at[-1]} read, {len(o)} words"); assert not o and len(h.ctag) >= len(h.T) - 1
+            l = h.lane
+            if l.on and l.reading: at.append(l.reading); l.halt = l.reading[0] > 200
+        o = h.generate(long, n, eos=-1, hook=lambda h: tick())
+        print(f"  stopped while reading a text of {len(long)} tokens after {time.monotonic() - t:.1f}s, {at[-1]} read, {len(o)} words"); assert not o and len(h.lane.C) >= len(h.lane.T) - 1
         print("  and then:", repr(tok.decode(h.generate(prompt("What is the capital of Nigeria?"), 12))), flush=True)
         assert same(a, b) == n and same(a, c) == n
     else:
         N, st = 24, {}
-        ref = h.generate(ids, N, mode="plain", eos=-1); base = list(h.ctag)
-        h.T, h.ctag = [], []
+        ref = h.generate(ids, N, mode="plain", eos=-1)
+        for l in h.lanes: l.clear()
         victims = [h.devs[1].name] if what in ("freeze", "kill", "relay") else [h.devs[0].name, h.devs[1].name] if what == "two" else [h.devs[2].name]
         n0 = len(ids)
         def hook(h):
-            n = len(h.T) - len(ids)
+            n = len(h.lane.T) - len(ids)
             if n >= 6 and "t" not in st and not h.flight:
                 st["hash"] = h.kv_hashes(n0); st["t"] = time.monotonic()
                 for v in victims:
@@ -107,7 +141,7 @@ try:
             if what == "freeze" and h.events and "woke" not in st:
                 st["woke"] = time.monotonic(); os.killpg(procs[victims[0]].pid, signal.SIGCONT)
         out = h.generate(ids, N, mode="plain", eos=-1, hook=hook)
-        gaps = [b - a for a, b in zip(h.stamps, h.stamps[1:])]
+        gaps = [b - a for a, b in zip(h.lane.stamps, h.lane.stamps[1:])]
         print(json.dumps(dict(scenario=what, same_output=out == ref, longest_pause=round(max(gaps), 2), layout=layout())), flush=True)
         for e in h.events: print("  event", json.dumps(rnd(e)), flush=True)
         print("  memory bit-exact:", h.kv_hashes(n0) == st["hash"], flush=True)

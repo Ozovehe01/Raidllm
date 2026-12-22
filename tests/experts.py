@@ -206,6 +206,7 @@ def prompt(q):
     return tok.encode("<|im_start|>user\n" + q + "<|im_end|>\n<|im_start|>assistant\n").ids
 
 
+signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped from outside"))      # so that the devices are stopped as well
 try:
     # A stands on the main device's disk, as its helper does; the others start with nothing
     sizes = dict(whole=(.8, .8, .8), sliced=(.6, .55, .45), relay=(.6, .55, .45), helper=(.8, .75, .045), short=(.4, .4, .25), grow=(1.2, 1.2))[what]
@@ -225,7 +226,7 @@ try:
     assert ref[:8] == first
     print("  answer:", repr(tok.decode(ref))[:110])
     pipe = h.generate(q, N, eos=-1)
-    print(f"  {N / (h.t_end - h.t_start):.1f} words/s; the same with guessing: {pipe == ref}")
+    print(f"  {N / (h.lane.t_end - h.lane.t_start):.1f} words/s; the same with guessing: {pipe == ref}")
     assert pipe == ref
     if what == "whole":
         victim = h.devs[1].name
@@ -240,7 +241,7 @@ try:
     seen, st = [], {}
 
     def hook(h):
-        if len(h.T) - len(q) >= 15 and "t" not in st:
+        if len(h.lane.T) - len(q) >= 15 and "t" not in st:
             st["t"] = time.monotonic()
             if victim:
                 os.killpg(procs[victim].pid, signal.SIGKILL)
@@ -250,7 +251,7 @@ try:
             time.sleep(0.02)
     n = 300 if what == "grow" else N
     out = h.generate(q, n, eos=-1, hook=hook)
-    gaps = [b - a for a, b in zip(h.stamps, h.stamps[1:])]
+    gaps = [b - a for a, b in zip(h.lane.stamps, h.lane.stamps[1:])]
     print(f"  {'lost ' + victim if victim else 'done'}: same text {out[:N] == ref}, longest pause {max(gaps):.2f}s, repairs {len(h.events)}")
     for e in h.events:
         print("   ", json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in e.items()}))

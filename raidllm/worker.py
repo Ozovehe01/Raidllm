@@ -10,19 +10,20 @@ Protection has two parts, like a database:
                      on disk, for exactly the layers this device would adopt
 """
 import hashlib, os, queue, secrets, shutil, tempfile, threading, time
+from itertools import groupby
 import psutil, torch
 from . import experts, fetch, net
 from .succession import Watchdog, knock, seek
-from .model import Config, Slice, Weights, best_dtype, dense_ram, is_q4, layer_file, valid_prefix, DT
+from .model import Config, Slice, Weights, best_dtype, block, dense_ram, is_q4, layer_file, valid_prefix, DT
 
 RUN = os.environ.get("RAIDLLM_RUN") or secrets.token_hex(8)   # tells a reconnect apart from a second copy
 BITE = 256 << 10            # mirror frames stay small so they never block a token
 
 
 class Mirror:
-    def __init__(self, path, layers, cfg, ctx):
+    def __init__(self, path, layers, cfg, size):
         self.layers, self.path = list(layers), path
-        shape = (len(self.layers), 2, cfg.kvh, ctx, cfg.hd)
+        shape = (len(self.layers), 2, cfg.kvh, size, cfg.hd)
         n = 1
         for s in shape:
             n *= s
@@ -31,7 +32,7 @@ class Mirror:
             os.unlink(path)   # space is reclaimed when the mapping goes away
         except OSError:
             pass              # Windows: removed with the session folder
-        self.tags = torch.full((ctx,), -1, dtype=torch.int32)
+        self.tags = torch.full((size,), -1, dtype=torch.int32)
 
     def write(self, p, n, tags, buf):
         s = self.t.shape
@@ -62,6 +63,15 @@ class Relay:
 
     def close(self):
         pass
+
+
+def runs(tags):
+    """[5, 5, 5, 7] as [[5, 3], [7, 1]]: long lists of tags are mostly repeats."""
+    return [[g, len(list(x))] for g, x in groupby(tags)]
+
+
+def tags_of(pairs):
+    return torch.tensor([g for g, n in pairs for _ in range(n)], dtype=torch.int32)
 
 
 def peer_id(pid):
@@ -95,6 +105,7 @@ class Session:
         self.dog = Watchdog(self._silence)
         self.inbox, self.done = queue.Queue(), threading.Event()
         self.epoch, self.gen, self.next, self.m, self.mid = -1, 0, None, None, 0
+        self.gens, self.last = [0], False     # of each lane; do we hold the last layer
         self.targets, self.mirrors, self.peers, self.keys, self.pid = [], {}, {}, {}, None
         self.busy, self.out, self.final, self.pool = 0.0, None, None, None
         os.makedirs(os.path.join(fetch.HOME, "tmp"), exist_ok=True)
@@ -173,6 +184,9 @@ class Session:
             self.to = msg["to"]
             conn.close()
         elif t == "cancel":
+            for i in msg["lanes"]:
+                if i < len(self.gens):
+                    self.gens[i] = max(self.gens[i], msg["gen"])
             self.gen = max(self.gen, msg["gen"])
         elif t == "mirror":
             m = self.mirrors.get(msg["key"])
@@ -245,7 +259,8 @@ class Session:
 
     # ---- receiving a model, piece by piece, from the head
     def do_model(self, msg, buf):
-        self.mid, self.model, self.ctx = msg["mid"], msg["model"], msg["ctx"]
+        self.mid, self.model, self.ctx, self.lanes = msg["mid"], msg["model"], msg["ctx"], msg["lanes"]
+        self.size, self.gens = self.ctx * self.lanes, [0] * self.lanes
         for t in self.targets:
             t["link"].close()
         if self.out:
@@ -273,6 +288,21 @@ class Session:
             return self.do_bench(dict(mid=self.mid), None)
         for _ in range(6):
             self._ask()
+
+    def do_resize(self, msg, buf):
+        """Memory for fewer conversations. What was in it is read again."""
+        self.lanes, self.size = msg["lanes"], self.ctx * msg["lanes"]
+        self.gens = [max(self.gens)] * self.lanes
+        if self.m is None:
+            return                            # still getting the model
+        self._unmirror()
+        self.mirrors = {}
+        self.m.resize(self.size)
+        self.log = torch.zeros(self.size, self.m.cfg.d, dtype=DT)
+        self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
+        if self.pool:                         # what this frees is for experts
+            self.room = int(max(0, self.free - 2 * dense_ram(self.m.cfg, self.size)))
+            self.pool.store.budget = max(self.room, 1)
 
     def _ask(self):
         nxt = next(self.plan, None)
@@ -312,11 +342,11 @@ class Session:
             return self._ready_experts(cfg)
         dt, sec = best_dtype(self.path)
         size = os.path.getsize(layer_file(self.path, 0)) * (2 if dt != DT and not is_q4(self.path) else 1)
-        per = size + 2 * cfg.kvh * cfg.hd * self.ctx * (2 if dt == DT else 4)
+        per = size + 2 * cfg.kvh * cfg.hd * self.size * (2 if dt == DT else 4)
         cap = int(min(cfg.L, usable(free_ram()) // per))
-        self.m = Slice(self.path, 0, 0, self.ctx, dt)
-        self.log = torch.zeros(self.ctx, cfg.d, dtype=DT)
-        self.logtag = torch.full((self.ctx,), -1, dtype=torch.int32)
+        self.m = Slice(self.path, 0, 0, self.ctx, dt, lanes=self.lanes)
+        self.log = torch.zeros(self.size, cfg.d, dtype=DT)
+        self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
         self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap))
         self.say(f"Ready. Room for {cap} of {cfg.L} layers.")
 
@@ -324,14 +354,14 @@ class Session:
         """Which layers and which experts we hold are two separate questions."""
         from . import q4
         q4.warm_experts()
-        per, free = dense_ram(cfg, self.ctx), usable(free_ram())
-        self.room = int(max(0, free - 2 * per))
+        per, free = dense_ram(cfg, self.size), usable(free_ram())
+        self.free, self.room = free, int(max(0, free - 2 * per))
         store = experts.Store(self.path, cfg, budget=max(self.room, 1))
         self.pool = experts.Shared(store, self.pid, self._route, lambda m: self.head.send(dict(m, mid=self.mid)), self.files,
                                    lambda p: self.peers.get(p) is not None and self.peers[p].closed)
-        self.m = Slice(self.path, 0, 0, self.ctx, torch.float32, pool=self.pool)
-        self.log = torch.zeros(self.ctx, cfg.d, dtype=DT)
-        self.logtag = torch.full((self.ctx,), -1, dtype=torch.int32)
+        self.m = Slice(self.path, 0, 0, self.ctx, torch.float32, pool=self.pool, lanes=self.lanes)
+        self.log = torch.zeros(self.size, cfg.d, dtype=DT)
+        self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
         layer = per + cfg.experts * store.size
         ms = 1.2e3 * fetch._params(fetch.CATALOG[self.model]) / speed()
         self.head.send(dict(t="ready", mid=self.mid, ms=ms, cap=int(min(cfg.L, free // per)), size=store.size * experts.STRIPE,
@@ -348,43 +378,72 @@ class Session:
                 continue
             if msg is None:
                 break
-            if self.m is None and msg["t"] not in ("model", "file", "lost"):
+            if self.m is None and msg["t"] not in ("model", "file", "lost", "resize"):
                 continue                      # left over from the previous model
             getattr(self, "do_" + msg["t"])(msg, buf)
 
     def ack(self, tag, **kw):
         self.head.send(dict(t="ack", tag=tag, **kw))
 
+    def _forward(self, x, segs, layers, unwanted):
+        """An expert that nobody has any more is waited for, but only as long as somebody
+        wants the result. Otherwise we would never hear who leads now."""
+        if self.pool:
+            self.pool.unwanted = lambda: self.head.closed or self.done.is_set() or unwanted()
+        return self.m.forward(x, segs, layers)
+
     def do_fwd(self, msg, buf):
-        if msg["epoch"] != self.epoch or msg["gen"] < self.gen:
-            return                            # old topology, or a cancelled guess
-        p, n = msg["p"], msg["n"]
+        """Words of one or more conversations: segs is [[place, how many, generation,
+        how many of the last ones the leader needs], ...]."""
+        if msg["epoch"] != self.epoch:
+            return                            # old topology
+        segs, live = msg["segs"], [s[2] >= self.gens[s[0] // self.ctx] for s in msg["segs"]]
+        if not any(live):
+            return                            # all of it was guesses that turned out wrong
         t0 = time.perf_counter()
-        x = self.m.forward(net.unpack(buf, (n, self.m.cfg.d)), p)
+        x = net.unpack(buf, (sum(s[1] for s in segs), self.m.cfg.d))
+        if not all(live):
+            x = torch.cat([a for a, ok in zip(x.split([s[1] for s in segs]), live) if ok])
+            segs = [s for s, ok in zip(segs, live) if ok]
+        try:
+            x = self._forward(x, [(p, n) for p, n, _, _ in segs], None, lambda: all(s[2] < self.gens[s[0] // self.ctx] for s in segs))
+        except experts.Unwanted:
+            for p, n, _, _ in segs:           # only half of it was written
+                self.m.tags[p:p + n] = -1
+            return
         self.busy += time.perf_counter() - t0
-        self.m.tags[p:p + n] = msg["gen"]
-        self.log[p:p + n] = x
-        self.logtag[p:p + n] = msg["gen"]
-        self.next.send(msg, x)
+        out, r = [], 0
+        for p, n, gen, k in segs:
+            self.m.tags[p:p + n] = gen
+            self.log[p:p + n] = x[r:r + n]
+            self.logtag[p:p + n] = gen
+            out.append(x[r + n - k:r + n])
+            r += n
+        self.next.send(dict(msg, segs=segs), torch.cat(out) if self.last else x)
         for tg in self.targets:
-            tg["want"], tg["upto"] = p + n, min(tg["upto"], p)
+            for p, n, _, _ in segs:
+                i = p // self.ctx
+                tg["want"][i], tg["upto"][i] = p + n, min(tg["upto"][i], p)
         self._pump()
 
     # ---- mirroring: a background stream that yields to everything else
     def _pump_due(self):
-        return any(t["upto"] < t["want"] for t in self.targets)
+        return any(u < w for t in self.targets for u, w in zip(t["upto"], t["want"]))
 
     def _pump(self):
         for tg in self.targets:
             per = (tg["hi"] - tg["lo"]) * 4 * self.m.cfg.kvh * self.m.cfg.hd
             for _ in range(8):
-                p, n = tg["upto"], min(max(1, BITE // per), tg["want"] - tg["upto"])
-                if n <= 0 or tg["link"].backlog > 2 * BITE:
+                due = [i for i in range(self.lanes) if tg["upto"][i] < tg["want"][i]]
+                if not due or tg["link"].backlog > 2 * BITE:
                     break
-                kv = torch.stack([self.m.kv[i][:, :, p:p + n] for i in range(tg["lo"], tg["hi"])])
+                i = min(due, key=lambda i: tg["want"][i] - tg["upto"][i])       # almost safe first
+                p = tg["upto"][i]
+                n = min(max(1, BITE // per), tg["want"][i] - p)
+                kv = torch.stack([self.m.kv[j][:, :, p:p + n] for j in range(tg["lo"], tg["hi"])])
                 tg["link"].send(dict(t="mirror", key=tg["key"], p=p, n=n,
                                      tags=self.m.tags[p:p + n].tolist()), kv)
-                tg["upto"] = p + n
+                tg["upto"][i] = p + n
 
     def _warm(self, lo, hi):
         """Read inherited layers once so the system keeps them in spare RAM.
@@ -402,7 +461,7 @@ class Session:
     # ---- topology changes
     def do_mirror_in(self, msg, buf):
         self.mirrors[msg["key"]] = Mirror(os.path.join(self.tmp, msg["key"]),
-                                          range(msg["lo"], msg["hi"]), self.m.cfg, self.ctx)
+                                          range(msg["lo"], msg["hi"]), self.m.cfg, self.size)
         self.ack(msg["key"])
         self._warm(msg["lo"], msg["hi"])
 
@@ -422,40 +481,53 @@ class Session:
                     link = self._bulk(t["to"], t["addr"])
                 except (OSError, KeyError, net.BadKey):
                     link = Relay(self, t["to"])
-            self.targets.append(dict(key=t["key"], lo=t["lo"], hi=t["hi"], upto=0, want=msg["n"], link=link))
+            self.targets.append(dict(key=t["key"], lo=t["lo"], hi=t["hi"], link=link,
+                                     upto=[i * self.ctx for i in range(self.lanes)],
+                                     want=[i * self.ctx + msg["n"].get(str(i), 0) for i in range(self.lanes)]))
 
     def do_preload(self, msg, buf):
         self.m.load(range(msg["lo"], msg["hi"]))
         self.ack("preload")
 
+    def _commit(self, msg):
+        """(first place, tags) of what the leader counts on, for each lane."""
+        return {int(i): (int(i) * self.ctx, tags_of(c)) for i, c in msg["commit"].items()}
+
     def do_adopt(self, msg, buf):
-        """Take over layers [lo, hi). Replies with how much KV the mirror gave."""
+        """Take over layers [lo, hi). Replies with how much of each lane the mirror gave."""
         t0 = time.perf_counter()
         lo, hi = msg["lo"], msg["hi"]
-        commit = torch.tensor(msg["commit"], dtype=torch.int32)
         self.m.load(range(lo, hi))
         t1 = time.perf_counter()
         self.m.ensure_kv(range(lo, hi))
-        have, m = 0, self.mirrors.get(msg["key"])
-        if m is not None and m.layers == list(range(lo, hi)):
-            have = valid_prefix(m.tags, commit)
-            for j, i in enumerate(m.layers):
-                self.m.kv[i][:, :, :have] = m.t[j, :, :, :have].to(self.m.dt)
+        have, m = {}, self.mirrors.get(msg["key"])
+        for i, (at, commit) in self._commit(msg).items():
+            have[i] = 0
+            if m is not None and m.layers == list(range(lo, hi)):
+                have[i] = n = valid_prefix(m.tags[at:], commit)
+                for j, l in enumerate(m.layers):
+                    self.m.kv[l][:, :, at:at + n] = m.t[j, :, :, at:at + n].to(self.m.dt)
         self.ack("adopt", have=have, load=t1 - t0, copy=time.perf_counter() - t1)
 
     def do_replay(self, msg, buf):
-        """Recompute KV of layers [lo, hi) for positions [p, end), then hand the
+        """Recompute KV of layers [lo, hi) for places [p, end) of one lane, then hand the
         result to the next device in msg["then"]. Input: the wire, or our log."""
         if msg["epoch"] != self.epoch:
             return                            # a recovery that was itself interrupted
         p, end = msg["p"], msg["end"]
         x = self.log[p:end] if buf is None else net.unpack(buf, (end - p, self.m.cfg.d))
-        ys = [self.m.forward(x[s:s + 128], p + s, range(msg["lo"], msg["hi"]))
-              for s in range(0, end - p, 128)]
+        ys, s, at, gen = [], 0, p // self.ctx * self.ctx, self.gen
+        while s < end - p:                    # cut where reading always cuts
+            n = block(p - at + s, msg["asked"] - at, 128)
+            try:
+                ys.append(self._forward(x[s:s + n], p + s, range(msg["lo"], msg["hi"]), lambda: self.gen > gen))
+            except experts.Unwanted:          # the leader began this repair again
+                self.m.tags[p:end] = -1
+                return
+            s += n
         if msg["then"]:
             nx, rest = msg["then"][0], msg["then"][1:]
-            self._route(nx["to"]).send(dict(t="replay", epoch=msg["epoch"], p=p, end=end, lo=nx["lo"],
-                                            hi=nx["hi"], then=rest), torch.cat(ys))
+            self._route(nx["to"]).send(dict(msg, lo=nx["lo"], hi=nx["hi"], then=rest), torch.cat(ys))
         self.ack("replay")
 
     def do_config(self, msg, buf):
@@ -465,25 +537,27 @@ class Session:
         self.m.drop(old - new)
         self.m.load(sorted(new))
         self.m.lo, self.m.hi = msg["lo"], msg["hi"]
-        self.epoch, self.gen = msg["epoch"], msg["gen"]
-        n = len(msg["commit"])
-        if n:
-            self.m.tags[:n] = torch.tensor(msg["commit"], dtype=torch.int32)
+        self.epoch, self.gen, self.gens = msg["epoch"], msg["gen"], [max(g, msg["gen"]) for g in self.gens]
+        for at, commit in self._commit(msg).values():
+            self.m.tags[at:at + len(commit)] = commit
         if not msg["keep_log"]:
             self.logtag[:] = -1
-        self.next = self._route(msg["next"])
+        self.next, self.last = self._route(msg["next"]), msg["next"] == 0
         self.mirrors = {}
         self.ack("config", direct=not isinstance(self.next, Relay))
 
     def do_logstat(self, msg, buf):
-        """Is our activation log intact for positions [p, end)?"""
-        c = torch.tensor(msg["commit"], dtype=torch.int32)
-        self.ack("logstat", ok=bool((self.logtag[msg["p"]:len(c)] == c[msg["p"]:]).all()))
+        """Is our activation log intact from place p on, for each lane that needs it?"""
+        out = {}
+        for i, (at, c) in self._commit(msg).items():
+            p = msg["p"][str(i)]
+            out[i] = bool((self.logtag[at + p:at + len(c)] == c[p:]).all())
+        self.ack("logstat", ok=out)
 
     def do_hash(self, msg, buf):
-        """Fingerprint this device's KV, layer by layer, for positions [0, n)."""
+        """Fingerprint this device's KV, layer by layer, for n places from at on."""
         import hashlib
-        self.ack("hash", h={i: hashlib.sha1(net.pack(self.m.kv[i][:, :, :msg["n"]])).hexdigest()
+        self.ack("hash", h={i: hashlib.sha1(net.pack(self.m.kv[i][:, :, msg["at"]:msg["at"] + msg["n"]])).hexdigest()
                             for i in range(self.m.lo, self.m.hi)})
 
 

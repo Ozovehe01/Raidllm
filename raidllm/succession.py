@@ -211,12 +211,13 @@ class Watchdog:
                 self.on_silence()
 
 
-def spare(model, ctx, held):
-    """Memory that would be left if this device led on top of the layers it holds."""
+def spare(model, ctx, size, held):
+    """Memory that would be left if this device led on top of the layers it holds.
+    size: places for words in all conversations together."""
     from .worker import free_ram
     m, free = fetch.CATALOG[model], free_ram()
     if os.environ.get("RAIDLLM_RAM_GB"):      # a pretended size does not shrink by itself
-        free -= held * fetch.layer_ram(m, ctx)
+        free -= held * fetch.layer_ram(m, size)
     return free - fetch.head_ram(m, ctx)
 
 
@@ -262,7 +263,7 @@ class Standby:
         if t == "welcome":
             self.conn, self.rep = conn, None
             self.on_page(conn, msg)
-        elif t in ("page", "chat", "digest"):
+        elif t in ("page", "yours", "live", "answer"):
             self.on_page(conn, msg)
         elif t == "ping":
             conn.send(dict(t="pong"))
@@ -293,6 +294,8 @@ class Standby:
                     if mine and not (os.path.exists(p) and os.path.getsize(p) == size):
                         self.job["todo"].append((model, f, size, digest))
             self._ask(conn)
+        elif t == "resize" and self.job:
+            self.job["lanes"] = msg["lanes"]
         elif t == "file":
             self._file(conn, msg, buf)
 
@@ -343,7 +346,7 @@ class Standby:
         wrong, told = 0, False
         while j is self.job and not conn.closed:
             held = sum(x["hi"] - x["lo"] for x in (self.rep or {}).get("layout", ()) if x["uid"] == self.me.uid)
-            room = spare(j["model"], j["ctx"], held)
+            room = spare(j["model"], j["ctx"], j["ctx"] * j["lanes"], held)
             fits = room > (0 if self.able else 3e8)
             wrong = wrong + 1 if fits != self.able else 0
             if wrong >= (3 if told else 1):
@@ -356,10 +359,13 @@ class Standby:
 
     def _state(self, msg):
         if "layout" in msg:
-            self.rep = {k: msg[k] for k in ("layout", "epoch", "mid", "model", "ctx", "nid")}
-            self.rep.update(T=[], C=[])
+            self.rep = {k: msg[k] for k in ("layout", "epoch", "mid", "model", "ctx", "count", "nid")}
+            self.rep["lanes"] = {}
         r = self.rep
         if r is None:
             return
-        r["T"][msg["i"]:], r["C"][msg["j"]:] = msg["toks"], msg["tags"]
-        r.update(term=msg["term"], gen=msg["gen"], turn=msg["turn"], leader=msg["leader"])
+        for i, (j, tags, prints, asked) in msg["lanes"].items():
+            C = r["lanes"].get(int(i), ([],))[0]
+            C[j:] = [g for g, n in tags for _ in range(n)]
+            r["lanes"][int(i)] = C, prints, asked
+        r.update(term=msg["term"], gen=msg["gen"], many=msg["many"], leader=msg["leader"])

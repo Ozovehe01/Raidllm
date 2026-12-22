@@ -2,15 +2,21 @@
 
 One thread (the engine) runs everything here except the network readers, which
 only record what arrived.
+
+Several conversations are answered at once, each in its own lane (see model.py). While
+one computer works on the words of some, the next one works on those of others, so
+nobody waits. With a single conversation, guessed words fill the gaps instead.
 """
 import hashlib, os, queue, secrets, threading, time
-from collections import deque
+import torch
+from copy import copy
 from itertools import permutations
 from . import experts, fetch, net
+from .worker import runs
 from .succession import spare
-from .model import Drafter, Ends, choose
+from .model import BLOCK, Drafter, Ends, block, choose
 
-CHUNK = 128
+CHUNK, SIP = 4 * BLOCK, BLOCK                 # words read at once: alone, and while others get answers
 
 
 class Dead(Exception):
@@ -42,7 +48,7 @@ class Watch:
     def __init__(self, conn, uid, name, port):
         ip = net.my_ip() if conn.ip.startswith("127.") else conn.ip
         self.conn, self.uid, self.name, self.addr = conn, uid, name, (ip, port)
-        self.able, self.seen, self.T, self.C, self.sent = False, time.monotonic(), [], [], None
+        self.able, self.seen, self.sent, self.has = False, time.monotonic(), None, {}
 
 
 class Dev:
@@ -68,6 +74,15 @@ class Dev:
         now = time.monotonic()
         self.gap = max(now - self.seen, self.gap * 0.995)   # slowly forget old hiccups
         self.seen = now
+
+    def spare(self, L, old, new, saved):
+        """What it could hold if the memory of conversations took less room.
+        old, new: bytes for a layer. saved: the difference. Returns {name: value}."""
+        if self.fit is None:
+            return dict(cap=min(L, int(self.cap * old // new)))
+        free, dense = self.room + 2 * self.dense, self.dense - saved
+        whole = dense + sum(1 for k in self.every if k[0] == 0) * self.size
+        return dict(dense=dense, room=free - 2 * dense, fit=int(min(L, free // whole)), cap=int(min(L, self.cap * self.dense // dense)))
 
     @property
     def n(self):
@@ -195,12 +210,71 @@ def _same(a, b):
     return next(i for i in range(n) if a[i] != b[i])
 
 
+class Lane:
+    """One conversation in the memory of the model. It stays after its answer, so that
+    the next question only needs its new words read.
+    T: its words, or None if another leader had it and we only know its fingerprints
+    C: for each word the devices have in memory, the generation that wrote it"""
+
+    def __init__(self, i, ctx):
+        self.i, self.at, self.ver = i, i * ctx, 0
+        self.clear()
+
+    def clear(self):
+        self.T, self.C, self.prints, self.who, self.salt = [], [], [], None, b""
+        self.on, self.halt, self.guess, self.sent, self.gen, self.used = False, False, [], 0, 0, 0.0
+        self.out_of_room = False              # its place is gone: this answer has to wait for another
+        self.reading, self.turn, self.asked = None, 0.0, 0
+        self.ver += 1
+
+    def start(self, T, C, who, salt, goal, mode, k, eos, emit, taste, odds, said):
+        self.T, self.C, self.who, self.salt, self.goal = T, C, who, salt, goal
+        self.mode, self.k, self.eos, self.emit, self.taste, self.odds = mode, k, eos, emit, taste, [] if odds else None
+        self.on, self.halt, self.begin, self.reused = True, False, len(T), len(C)
+        self.asked = len(T) - said - 1        # up to here it is read in blocks; the rest was, or will be, written word by word
+        self.stamps, self.stats, self.t_start = [], dict(chunks=0, misses=0, guessed=0, accepted=0), time.monotonic()
+        self.t_first = self.t_end = None
+        self._print = hashlib.blake2b(key=salt, digest_size=12)
+        self._printed, self.prints = 0, []
+        self.stamp()
+
+    def stamp(self):
+        """Note a fingerprint of the words so far. Without the salt, which its owner
+        has, nobody can tell from it what the words are."""
+        self._print.update(b"".join(t.to_bytes(4, "big") for t in self.T[self._printed:]))
+        self._printed = len(self.T)
+        self.prints = self.prints[:1] + self.prints[1:][-8:] + [[len(self.T), self._print.hexdigest()]]
+        self.ver += 1
+
+    def covers(self, prompt, salt):
+        """How much of this prompt is in memory here."""
+        most = min(len(self.C), len(prompt) - 1)
+        if self.T is not None:
+            return min(most, _same(self.T, prompt))
+        for n, x in reversed(self.prints):
+            if n <= len(prompt):
+                words = b"".join(t.to_bytes(4, "big") for t in prompt[:n])
+                if hashlib.blake2b(words, key=salt, digest_size=12).hexdigest() == x:
+                    return min(most, n)
+        return 0
+
+    @property
+    def out(self):
+        return self.T[self.begin:]
+
+    @property
+    def place(self):
+        """The next place whose result decides something."""
+        return len(self.T) - 1
+
+
 class Head:
     """door: how others reach this device. original: the main device people paired
     with, as opposed to one standing in for it."""
 
-    def __init__(self, door, ctx=4096, mirror=True, timeout=1.0, say=lambda s: None, original=True, term=1):
+    def __init__(self, door, ctx=4096, mirror=True, timeout=1.0, say=lambda s: None, original=True, term=1, lanes=1):
         self.door, self.uid, self.ctx, self.mirror_on = door, door.uid, ctx, mirror
+        self.lanes, self.many = [Lane(i, ctx) for i in range(lanes)], True
         self.original, self.term, self.slept, self.moved = original, term, False, None
         self.timeout, self.say = timeout + 2 * net.LAT, say
         self.ends = self.drafter = self.current = None
@@ -209,15 +283,15 @@ class Head:
         self.secret = secrets.token_bytes(32)
         self.epoch, self.gen, self.suspect = 0, 0, None
         self.devs, self.spares, self.events, self.joining = [], [], [], None
-        self.T, self.ctag, self.flight = [], [], deque()
+        self.flight, self.frame, self.lane = {}, 0, self.lanes[0]        # flight: {frame: (does it only read, lanes in it)}
         self.exposed, self.calm = [], -1
         self.watch, self.version, self.redo = {}, 0, False
+        self.had = 0                          # how many lanes there were before memory ran short
         self.every, self.short, self.safety = [], 0, None
         self.wish = None                      # (newcomer, lo, hi) while it collects its experts
         self.stirred, self.tended = False, 0.0            # who holds which experts may need a new look
-        self.turn = dict(state="new")         # what the person is waiting for
         self.expect, self.names = {}, {}
-        self.halt, self.reading, self.tick = False, None, lambda: None
+        self.tick = lambda: None
         self.stop = False
         self.port = door.port
 
@@ -263,41 +337,46 @@ class Head:
             self.redo = True                  # our own layers now need copies too, or no longer
 
     def _replicate(self):
-        """Send each follower whatever changed since last time."""
+        """Tell each follower what changed: which memory is whose. The words themselves
+        stay here and with the person who asked."""
         if not self.current:
             return
-        secret, heir = self.turn.get("secret"), next(iter(self._ranked()), None)
         for w in list(self.watch.values()):
-            T, C, turn = self.T, self.ctag, self.turn
-            if secret and w is not heir:      # someone's private words: only who comes next gets them
-                T, C, turn = [], [], dict(state="idle")
-            full = w.sent is None or w.sent[0] != self.version
+            now, full = (self.version, self.gen, self.term, self.many), w.sent is None or w.sent[0] != self.version
             if full:
-                w.T, w.C = [], []
-            now = (self.version, self.gen, dict(turn), self.term)
-            i, j = _same(w.T, T), _same(w.C, C)
-            if not full and now == w.sent and i == len(w.T) == len(T) and j == len(w.C) == len(C):
+                w.has = {}
+            news = {}
+            for l in self.lanes:
+                ver, C = w.has.get(l.i, (None, []))
+                if ver != l.ver:
+                    j = _same(C, l.C)
+                    news[l.i] = [j, runs(l.C[j:]), l.prints, l.asked]
+                    w.has[l.i] = l.ver, l.C[:]
+            if not news and now == w.sent:
                 continue
-            m = dict(t="state", term=self.term, gen=self.gen, turn=turn, leader=self.uid,
-                     i=i, toks=T[i:], j=j, tags=C[j:])
+            m = dict(t="state", term=self.term, gen=self.gen, leader=self.uid, many=self.many, lanes=news)
             if full:
-                m.update(epoch=self.epoch, mid=self.mid, model=self.model, ctx=self.ctx, nid=self.nid,
+                m.update(epoch=self.epoch, mid=self.mid, model=self.model, ctx=self.ctx, count=len(self.lanes), nid=self.nid,
                          layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms,
                                       keep_log=d.keep_log, addr=d.addr, room=d.room, dense=d.dense, size=d.size,
                                       fit=d.fit) for d in self.devs])
             w.conn.send(m)
-            w.T, w.C, w.sent = T[:], C[:], now
+            w.sent = now
 
     def resume(self, rep, gone=None):
         """Take over from a copy of the previous leader's state. gone: its uid, if
         it is lost with everything it held."""
         t0 = time.monotonic()
         self.model, self.ctx, self.mid, self.epoch, self.gen = (rep[k] for k in ("model", "ctx", "mid", "epoch", "gen"))
-        self.T, self.ctag, self.turn = list(rep["T"]), list(rep["C"]), rep["turn"]
+        self._lanes(rep["count"])
+        self.many = rep["many"]
+        for i, (C, prints, asked) in rep["lanes"].items():
+            l = self.lanes[i]
+            l.T, l.C, l.prints, l.asked, l.used = None, list(C), prints, asked, time.monotonic()
         entry, self.target = fetch.CATALOG[self.model], fetch.folder(self.model)
         self.nid, self.eos = rep["nid"] + 100, entry["end"]
         self.expect = {x["uid"]: x for x in rep["layout"]}
-        room = spare(self.model, self.ctx, sum(x["hi"] - x["lo"] for x in rep["layout"] if x["uid"] == self.uid))
+        room = spare(self.model, self.ctx, self.size, sum(x["hi"] - x["lo"] for x in rep["layout"] if x["uid"] == self.uid))
         self.current = self._describe()
         self.open()                           # the others arrive while we load
         self.ends = Ends(self.target)
@@ -324,11 +403,11 @@ class Head:
         for d in devs:                        # leading takes memory that layers could have had
             if self.is_local(d) and not d.gone:
                 held = d.hi - d.lo
-                d.cap = min(d.cap, held + max(0, int(room // fetch.layer_ram(entry, self.ctx))))
+                d.cap = min(d.cap, held + max(0, int(room // fetch.layer_ram(entry, self.size))))
         self._share_peers()
         if same:
             self.devs = devs
-            self.recover("raid")
+            self.recover()
         else:                                 # the old leader was lost while it was reorganising
             self.epoch = max(self.epoch, getattr(self, "top", 0)) + 1
             self.spares = [d for d in devs if not d.gone]
@@ -347,9 +426,19 @@ class Head:
         self.door.head = None
 
     def _describe(self):
-        return dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx, files=fetch.manifest(self.model),
+        return dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx, lanes=len(self.lanes), files=fetch.manifest(self.model),
                     guesser=fetch.CATALOG[self.model]["guesser"],
                     gfiles=fetch.manifest(fetch.CATALOG[self.model]["guesser"]))
+
+    @property
+    def size(self):
+        """Places for words in all lanes together."""
+        return self.ctx * len(self.lanes)
+
+    def _lanes(self, n):
+        self.lanes = [Lane(i, self.ctx) for i in range(n)]
+        self.lane = self.lanes[0]
+        self.flight.clear()
 
     def _know_experts(self):
         c = self.ends.cfg
@@ -357,13 +446,14 @@ class Head:
         self.safety = None
 
     # ---- choosing a model
-    def use(self, model):
-        """Switch every device to a model that is already prepared here."""
+    def use(self, model, lanes=None):
+        """Switch every device to a model that is already prepared here.
+        lanes: how many conversations it can work on at once."""
         with self.lock:
             self.current = None               # newcomers wait until we are set
         self.devs, self.spares, self.joining, self.suspect, self.wish = [], [], None, None, None
-        self.T, self.ctag, self.turn = [], [], dict(state="new")
-        self.flight.clear()
+        self._lanes(lanes or len(self.lanes))
+        self.had = 0
         self.epoch += 1
         self.ends = self.drafter = None       # free the old one first
         entry, self.target = fetch.CATALOG[model], fetch.folder(model)
@@ -387,7 +477,7 @@ class Head:
         d.lo = d.hi = d.cap = 0
         d.fit, d.ram, d.disk, d.told = None, set(), set(), None
         d.failed, d.progress = None, None
-        d.conn.send(dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx,
+        d.conn.send(dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx, lanes=len(self.lanes),
                          files=fetch.layers_only(self.current["files"])))
 
     def remove(self, name):
@@ -464,7 +554,7 @@ class Head:
     def _from_watch(self, w, msg):
         t = msg["t"]
         w.seen = time.monotonic()
-        if t in ("do", "job", "digest", "chat"):
+        if t in ("do", "job", "halt", "mark", "look"):
             return self.on_page(w, msg)
         if t == "want":
             c = self.current
@@ -498,7 +588,7 @@ class Head:
             d.last[msg["tag"]] = msg
             self.acks.put(msg)
         elif t == "prog":
-            d.last["prog:" + msg["key"]] = msg["upto"]
+            d.last.setdefault("prog:" + msg["key"], {})[(msg["upto"] - 1) // self.ctx] = msg["upto"]
         elif t in ("held", "missing") and self.current and msg["mid"] == self.mid:
             if t == "held":
                 d.experts(msg)
@@ -538,6 +628,7 @@ class Head:
             d.gone = True
         if w and self.watch.get(w.uid) is w and not self.stop:
             del self.watch[w.uid]
+            self.on_left(w.uid)
             self._line()
 
     def _heartbeat(self):
@@ -593,6 +684,10 @@ class Head:
             except queue.Empty:
                 if self._dead() or any(self.is_dead(self.known[i]) for i in want) or time.monotonic() > end:
                     raise Dead
+                if self.every:                # they may be waiting for experts that somebody is just bringing back
+                    self._collect()
+                    if self.stirred:
+                        self._tend()
         return got
 
     # ---- topology
@@ -612,16 +707,21 @@ class Head:
             d.conn.send(dict(t="peers", peers={x.id: dict(addr=x.addr, key=self._pair_key(d, x)) for x in live if x is not d}))
 
     def _configure(self):
-        n = max(len(self.T) - 1, 0)
+        commit = self._commit()
         for i, d in enumerate(self.devs):
             nxt = self.devs[i + 1].id if i + 1 < len(self.devs) else 0
             d.conn.send(dict(t="config", epoch=self.epoch, gen=self.gen, lo=d.lo, hi=d.hi,
-                             next=nxt, commit=self.ctag[:n], keep_log=d.keep_log))
+                             next=nxt, commit=commit, keep_log=d.keep_log))
             d.keep_log = True
         self._tend(True)
         for i, a in self._wait("config", [d.id for d in self.devs]).items():
             self.known[i].direct = a["direct"]
         self.suspect = None
+
+    def _here(self):
+        """Everyone who can hold experts, also the one that is just being given layers."""
+        j = self.joining and self.joining["d"]
+        return self.devs + self.spares + ([j] if j and j not in self.devs + self.spares else [])
 
     def _tend(self, now=False):
         """Experts: tell everyone what to hold, what to keep on disk, and who has what.
@@ -629,7 +729,7 @@ class Head:
         if not self.every or not self.devs or (not now and time.monotonic() - self.tended < 0.25):
             return
         self.stirred, self.tended = False, time.monotonic()
-        live = [d for d in self.devs + self.spares if not self.is_dead(d) and d.cap]
+        live = [d for d in self._here() if not self.is_dead(d) and d.cap]
         if not live:
             return
         homes, heir = {}, {}
@@ -642,13 +742,17 @@ class Head:
         if self.wish:
             heir.update({l: self.wish[0].id for l in range(*self.wish[1:])})
         L, ids = self.ends.cfg.L, {d.id for d in live}
-        if len(homes) < L or not set(homes.values()) <= ids:
-            self.stirred = True
-            return                            # in the middle of a repair, which ends with a call to us
         ram, disk = {d.id: d.ram for d in live}, {d.id: d.disk for d in live}
+        where = [{f"{l}-{s}": who for l, s in self.every if (who := [i for i in x if (l, s) in x[i]])} for x in (ram, disk)]
+        if len(homes) < L or not set(homes.values()) <= ids:
+            self.stirred = True               # in the middle of a repair, which ends with a call to us
+            for d in live:                    # until then only say who has what
+                if d.told and (d.told["ram"], d.told["disk"]) != tuple(where):
+                    d.told = dict(d.told, ram=where[0], disk=where[1])
+                    d.conn.send(d.told)
+            return
         hold, keep, self.short = experts.share(homes, {d.id: d.room - d.n * d.dense for d in live}, live[0].size, L,
                                                len(self.every) // L, ram, disk, {l: heir.get(l) for l in range(L)})
-        where = [{f"{l}-{s}": ids for l, s in self.every if (ids := [i for i in x if (l, s) in x[i]])} for x in (ram, disk)]
         for d in live:
             m = dict(t="experts", mid=self.mid, hold=hold[d.id], keep=keep[d.id], ram=where[0], disk=where[1])
             if m != d.told:
@@ -674,21 +778,21 @@ class Head:
 
     def alone(self):
         """Devices that have experts nobody else has yet, and how many of all experts are safe."""
-        live = [d for d in self.devs + self.spares if not self.is_dead(d)]
+        live = [d for d in self._here() if not self.is_dead(d)]
         once = [[d for d in live if k in d.disk] for k in self.every]
         return {h[0].name: h[0] for h in once if len(h) == 1}, sum(len(h) > 1 for h in once) / max(len(once), 1)
 
     @property
     def copies(self):
         """How safe the experts are: (computers that have the rarest one, average number that have one in RAM)."""
-        live = [d for d in self.devs + self.spares if not d.gone]
+        live = [d for d in self._here() if not d.gone]
         return (min(sum(k in d.disk for d in live) for k in self.every),
                 sum(k in d.ram for k in self.every for d in live) / len(self.every)) if self.every else (0, 0)
 
     def settled(self):
         """Is every expert where it should be?"""
         return all(set(d.told["hold"]) <= d.ram and set(d.told["keep"]) <= d.disk
-                   for d in self.devs + self.spares if d.told and not d.gone)
+                   for d in self._here() if d.told and not d.gone)
 
     def _protect(self):
         """Stream each device's KV to exactly the devices that would adopt it."""
@@ -698,23 +802,32 @@ class Head:
             if d.id == self._main() or not fits(hs):
                 if d.id != self._main():
                     self.exposed.append(d)
-                d.conn.send(dict(t="mirror_out", targets=[], n=0))
+                d.conn.send(dict(t="mirror_out", targets=[], n={}))
                 continue
             for h, lo, hi in hs:
                 k = f"e{self.epoch}-{d.id}-{lo}-{hi}"
                 h.conn.send(dict(t="mirror_in", key=k, lo=lo, hi=hi))
                 self._wait(k, [h.id])
                 tg.append(dict(key=k, lo=lo, hi=hi, to=h.id, addr=h.addr))
-            d.conn.send(dict(t="mirror_out", targets=tg, n=max(len(self.T) - 1, 0)))
+            d.conn.send(dict(t="mirror_out", targets=tg, n={l.i: len(l.C) for l in self.lanes}))
         self.redo = False
         self.version += 1                     # followers need the new layout
         self._replicate()
 
-    def _cancel(self):
+    def _commit(self):
+        """What the memory of each lane has to be, in short."""
+        return {l.i: runs(l.C) for l in self.lanes if l.C}
+
+    def _cancel(self, lanes=None):
+        """Forget what is on its way for these lanes, or for all."""
         self.gen += 1
+        lanes = self.lanes if lanes is None else lanes
+        for l in lanes:
+            l.gen, l.guess, l.sent = self.gen, [], len(l.C)
+        gone = {l.i for l in lanes}
+        self.flight = {f: (r, s - gone) for f, (r, s) in self.flight.items() if s - gone}
         for d in self.devs:
-            d.conn.send(dict(t="cancel", gen=self.gen))
-        self.flight.clear()
+            d.conn.send(dict(t="cancel", gen=self.gen, lanes=sorted(gone)))
 
     def _retire(self, d):
         """Fence a device off. If it wakes up it must join again as a new one."""
@@ -745,6 +858,8 @@ class Head:
                 p = arrange(split(pool, self.ends.cfg.L), self._main())
                 break
             except NoRoom:
+                if self._fewer(pool):
+                    continue
                 if not told:
                     self.say("Not enough memory left. Waiting for a device to come back...")
                     told = True
@@ -758,28 +873,66 @@ class Head:
         for d, lo, hi in p:
             d.lo, d.hi, d.keep_log = lo, hi, False
         self.epoch += 1
-        self.gen += 1
-        self.flight.clear()
+        for l in self.lanes:                  # whoever waits for an answer is read again first
+            l.C = []
+            l.ver += 1
+            if l.T is None or not l.on:
+                l.clear()
+        self._cancel()
         self._configure()
-        self._prefill(0)
         self._protect()
 
+    def _fewer(self, pool):
+        """Too little memory for this many conversations at once. If it is enough for
+        fewer, keep those that began first. Returns whether that helps."""
+        entry, L, was = fetch.CATALOG[self.model], self.ends.cfg.L, len(self.lanes)
+        ram = [fetch.layer_ram(entry, self.ctx * n) for n in range(was + 1)]
+        for n in range(was - 1, 0, -1):
+            new = [copy(d) for d in pool]
+            for d in new:
+                vars(d).update(d.spare(L, ram[was], ram[n], ram[was] - ram[n]))
+            try:
+                split(new, L)
+                break
+            except NoRoom:
+                pass
+        else:
+            return False
+        for d in list(self.known.values()):   # also whoever is still getting ready
+            d.conn.send(dict(t="resize", lanes=n))
+            if d.cap:
+                vars(d).update(d.spare(L, ram[was], ram[n], ram[was] - ram[n]))
+        for w in list(self.watch.values()):
+            w.conn.send(dict(t="resize", lanes=n))
+        stay = sorted(self.lanes, key=lambda l: (not l.on, l.t_start if l.on else -l.used))
+        for l in stay[n:]:
+            l.on, l.out_of_room, l.t_end = False, l.on, time.monotonic()
+        self.lanes = stay[:n]
+        for i, l in enumerate(self.lanes):
+            l.i, l.at = i, i * self.ctx
+        self.lane = self.lanes[0]
+        self.flight.clear()
+        with self.lock:
+            self.current = self._describe()
+        self.had = max(self.had, was)
+        self.on_event(dict(kind="fewer", lanes=n, was=was))
+        return True
+
     # ---- losing a device
-    def recover(self, mode="raid"):
-        """Repair until the pipeline works. mode: raid | log | restart."""
+    def recover(self):
+        """Repair until the pipeline works."""
         again = False
         while True:
             try:
-                self._recover_once(mode, again)
+                self._recover_once(again)
                 return
             except Dead:                      # more may vanish while we repair
                 again = True
 
-    def _recover_once(self, mode, again):
+    def _recover_once(self, again):
         t0, dead = time.monotonic(), self._dead()
-        n = max(len(self.T) - 1, 0)
-        commit, old, hs, h = self.ctag[:n], self.devs, [], 0
-        ev = dict(kind="loss" if dead else "reroute", mode=mode, dead=[d.name for d in dead], tokens=n,
+        n, old, hs = sum(len(l.C) for l in self.lanes), self.devs, []
+        ev = dict(kind="loss" if dead else "reroute", dead=[d.name for d in dead], tokens=n,
                   silent=max([t0 - d.seen for d in dead], default=0))
         if self.joining:                      # the newcomer waits its turn
             if self.joining["new"]:
@@ -793,58 +946,57 @@ class Head:
             self._retire(d)
         self.devs = [d for d in old if d not in dead]
         self._cancel()
-        if not simple:
-            self._rebuild()
-        else:
-            if dead:
-                h = self._inherit(mode, dead[0], old[:i], hs, commit, n, ev)
-            else:
-                h = n
+        if simple:
+            h = self._inherit(dead[0], old[:i], hs, ev) if dead else n
             self.epoch += 1
-            self.gen += 1
+            self._cancel()
             self._configure()
-            if mode == "restart":
-                self._prefill(0)
-                h = 0
             self._protect()
+        else:
+            h = 0
+            self._rebuild()
         ev.update(from_mirror=h, replayed=n - h, recover=time.monotonic() - t0)
         self.events.append(ev)
         self.on_event(ev)
 
-    def _inherit(self, mode, dead, ups, hs, commit, n, ev):
+    def _inherit(self, dead, ups, hs, ev):
+        """The neighbours take over the layers of a lost device, with the copies of its
+        memory. What the copies lack is worked out again, for each lane."""
+        commit, chain = self._commit(), [dict(to=a.id, lo=lo, hi=hi) for a, lo, hi in hs]
         for a, lo, hi in hs:
-            key = f"e{self.epoch}-{dead.id}-{lo}-{hi}" if mode == "raid" else ""
-            a.conn.send(dict(t="adopt", lo=lo, hi=hi, key=key, commit=commit))
-        r = self._wait("adopt", [a.id for a, _, _ in hs])
-        ev.update(load=max(x["load"] for x in r.values()), copy=max(x["copy"] for x in r.values()))
-        h = min(x["have"] for x in r.values())
-        if h < n and mode != "restart":
-            chain = [dict(to=a.id, lo=lo, hi=hi) for a, lo, hi in hs]
-            ids, ok = [a.id for a, _, _ in hs], False
-            if ups and hs[0][0] is ups[-1]:    # the upstream neighbour logged the lost inputs
-                ups[-1].conn.send(dict(t="logstat", p=h, commit=commit))
-                ok = self._wait("logstat", [ups[-1].id])[ups[-1].id]["ok"]
-            msg = dict(t="replay", epoch=self.epoch, p=h, end=n)
-            if ok:
-                a, lo, hi = hs[0]
-                a.conn.send(dict(msg, lo=lo, hi=hi, then=chain[1:]))
-            else:                             # or rebuild those inputs from the text
-                pre = [dict(to=u.id, lo=u.lo, hi=u.hi) for u in ups]
-                if ups and hs[0][0] is ups[-1]:
-                    pre[-1]["hi"] = chain[0]["hi"]
-                    chain = chain[1:]
-                chain = pre + chain
-                ids = [c["to"] for c in chain]
-                self.known[chain[0]["to"]].conn.send(
-                    dict(msg, lo=chain[0]["lo"], hi=chain[0]["hi"], then=chain[1:]),
-                    self.ends.embed(self.T[h:n]))
-            self._wait("replay", ids)
-            ev["source"] = "log" if ok else "text"
+            a.conn.send(dict(t="adopt", lo=lo, hi=hi, key=f"e{self.epoch}-{dead.id}-{lo}-{hi}", commit=commit))
+        got = self._wait("adopt", [a.id for a, _, _ in hs])
+        ev.update(load=max(x["load"] for x in got.values()), copy=max(x["copy"] for x in got.values()))
+        have = {l.i: min(x["have"].get(str(l.i), 0) for x in got.values()) for l in self.lanes if l.C}
+        less = [l for l in self.lanes if l.C and have[l.i] < len(l.C)]
+        near, logged = bool(ups) and hs[0][0] is ups[-1], {}
+        if less and near:                     # the upstream neighbour logged the lost inputs
+            ups[-1].conn.send(dict(t="logstat", p=have, commit={l.i: commit[l.i] for l in less}))
+            logged = self._wait("logstat", [ups[-1].id])[ups[-1].id]["ok"]
+        for l in less:
+            h, n = have[l.i], len(l.C)
+            msg = dict(t="replay", epoch=self.epoch, p=l.at + h, end=l.at + n, asked=l.at + l.asked)
+            if logged.get(str(l.i)):
+                hs[0][0].conn.send(dict(msg, lo=hs[0][1], hi=hs[0][2], then=chain[1:]))
+                self._wait("replay", [c["to"] for c in chain])
+                ev["source"] = "log"
+            elif l.T is None:                 # we do not have its words: its owner will send them
+                l.C = l.C[:h]
+                l.ver += 1
+            else:                             # rebuild those inputs from the text
+                pre, rest = [dict(to=u.id, lo=u.lo, hi=u.hi) for u in ups], chain
+                if near:
+                    pre[-1]["hi"], rest = chain[0]["hi"], chain[1:]
+                first, *then = pre + rest
+                self.known[first["to"]].conn.send(dict(msg, lo=first["lo"], hi=first["hi"], then=then),
+                                                  self.ends.embed(l.T[h:n]))
+                self._wait("replay", [c["to"] for c in pre + rest])
+                ev["source"] = "text"
         for a, lo, hi in hs:
             if hi > a.hi:
                 a.keep_log = False            # its output boundary moved
             a.lo, a.hi = min(a.lo, lo), max(a.hi, hi)
-        return h
+        return sum(have.values())
 
     # ---- gaining a device: prepared in the background while running
     def _placement(self, new):
@@ -943,7 +1095,7 @@ class Head:
                     self._prepare(d, min(lo, d.lo), max(hi, d.hi), [(lo, hi, give)], new=False)
             return
         j = self.joining
-        d, n = j["d"], max(len(self.T) - 1, 0)
+        d, n = j["d"], sum(len(l.C) for l in self.lanes)
         if self.is_dead(d):
             self.joining = None
             if j["new"]:
@@ -952,21 +1104,22 @@ class Head:
         if j["step"] == 0:
             if "preload" in d.last and all(k in d.last for k, *_ in j["parts"]):
                 for k, a, b, s in j["parts"]:
-                    s.conn.send(dict(t="mirror_out", add=True, n=n,
+                    s.conn.send(dict(t="mirror_out", add=True, n={l.i: len(l.C) for l in self.lanes},
                                      targets=[dict(key=k, lo=a, hi=b, to=d.id, addr=d.addr)]))
                 j["step"] = 1
             return
-        if n and min(d.last.get("prog:" + k, 0) for k, *_ in j["parts"]) < n - 16:
+        if any(l.C and d.last.get("prog:" + k, {}).get(l.i, 0) < l.at + len(l.C) - 16 for k, *_ in j["parts"] for l in self.lanes):
             return                            # still catching up
         t0 = time.monotonic()
         self._cancel()
-        commit = self.ctag[:n]
+        commit = self._commit()
         while True:
-            have = []
+            short = False
             for k, a, b, _ in j["parts"]:
                 d.conn.send(dict(t="adopt", lo=a, hi=b, key=k, commit=commit))
-                have.append(self._wait("adopt", [d.id])[d.id]["have"])
-            if min(have) >= n:
+                have = self._wait("adopt", [d.id])[d.id]["have"]
+                short |= any(have.get(str(l.i), 0) < len(l.C) for l in self.lanes)
+            if not short:
                 break
             if time.monotonic() - t0 > 3:     # not converging: try again later
                 self.joining = None
@@ -988,7 +1141,7 @@ class Head:
         self.devs.sort(key=lambda x: x.lo)
         self.joining = None
         self.epoch += 1
-        self.gen += 1
+        self._cancel()
         self._configure()
         self._protect()
         ev = dict(kind="join" if j["new"] else "shift", name=d.name, pause=time.monotonic() - t0, tokens=n)
@@ -998,6 +1151,9 @@ class Head:
     # ---- running the pipeline
     def on_event(self, ev):
         pass
+
+    def on_left(self, uid):
+        """Called when a person's computer is no longer connected."""
 
     def on_wait(self):
         """Called again and again while too little memory is left. May raise."""
@@ -1014,13 +1170,13 @@ class Head:
         except Dead:
             self.recover()
 
-    def idle(self, on_loss="raid"):
+    def idle(self):
         """Keep the cluster healthy while nobody is asking anything."""
         try:
             self._check()
             self._collect()
             self._replicate()
-            if self.spares and len(self.T) < 2 and self.joining is None and getattr(self, "tried", None) != self.epoch:
+            if self.spares and not any(l.C for l in self.lanes) and self.joining is None and getattr(self, "tried", None) != self.epoch:
                 t0, new = time.monotonic(), list(self.spares)      # nothing to lose yet: split afresh
                 self._rebuild()
                 self.tried = self.epoch
@@ -1034,24 +1190,83 @@ class Head:
                 self._configure()
                 self._protect()
         except Dead:
-            self.recover(on_loss)
+            self.recover()
 
-    def _send(self, p, toks):
-        self.devs[0].conn.send(dict(t="fwd", epoch=self.epoch, gen=self.gen, p=p, n=len(toks)),
-                               self.ends.embed(toks))
-        self.flight.append((p, len(toks)))
+    # ---- answering
+    def ask(self, prompt, max_new, who=None, salt=b"", mode="pipe", k=3, eos=None, emit=None, taste=None, odds=False, said=0):
+        """Start an answer. Returns its lane, or None if all are in use.
+        who: the conversation. mode: plain (no guessing) | pipe (send guesses without
+        waiting, so that every device works at the same time). taste: see model.choose.
+        said: how many of the last words of the prompt are the start of this answer.
+        odds: remember how sure the model was. Setting lane.halt ends it early."""
+        free = [l for l in self.lanes if not l.on]
+        if not free:
+            return None
+        have = {l.i: l.covers(prompt, salt) for l in free}
+        best = max(free, key=lambda l: have[l.i])
+        if have[best.i] <= len(best.C) / 2 and (who is None or best.who != who):    # little in common: spare it if we can
+            mine = [l for l in free if who is not None and l.who == who]
+            best = mine[0] if mine else min(free, key=lambda l: (bool(l.C), l.used))
+        n = have[best.i]
+        if n < min(len(best.C), len(prompt) - said):          # leaves the old words inside a block: read that whole block
+            n = n // BLOCK * BLOCK
+        best.start(list(prompt), best.C[:n], who, salt, min(len(prompt) + max_new, self.ctx - 16), mode, k,
+                   self.eos if eos is None else eos, emit, taste, odds, said)
+        self.lane = best
+        self._cancel([best])
+        self._replicate()
+        return best
+
+    def step(self, wait=0.5):
+        """One round for everyone who waits: send what can be sent, use what came back."""
+        try:
+            self._join_step()
+            for l in self.lanes:
+                if l.on and l.halt:
+                    self._end(l)
+            r = self._recv(0 if self._feed() else wait)
+            while r:
+                self._take(*r)
+                r = self._recv(0)
+        except Dead:
+            self.recover()
+
+    @property
+    def busy(self):
+        return [l for l in self.lanes if l.on]
+
+    def _end(self, l):
+        """The answer of this lane is over. Its memory stays."""
+        self._cancel([l])
+        l.on, l.halt, l.reading, l.used, l.t_end = False, False, None, time.monotonic(), time.monotonic()
+        if len(l.T) > len(l.C) + 1 and len(l.T) == l.begin:     # stopped before the question was read
+            l.T, l.begin = l.T[:len(l.C) + 1], len(l.C) + 1
+            l._print, l._printed, l.prints = hashlib.blake2b(key=l.salt, digest_size=12), 0, []
+            l.stamp()
+        self._replicate()
+
+    def _send(self, parts):
+        """parts: [(lane, words, how many results are needed)]"""
+        self.frame += 1
+        toks = [t for _, ts, _ in parts for t in ts]
+        self.devs[0].conn.send(dict(t="fwd", epoch=self.epoch, id=self.frame,
+                                    segs=[[l.at + l.sent, len(ts), l.gen, k] for l, ts, k in parts]), self.ends.embed(toks))
+        self.flight[self.frame] = not any(k for *_, k in parts), {l.i for l, _, _ in parts}
         self.sent_at = time.monotonic()
+        for l, ts, _ in parts:
+            l.sent += len(ts)
+            l.turn = self.sent_at
+            l.stats["chunks"] += 1
 
     def _recv(self, timeout):
-        """Next live result, or None. Raises Dead if the pipeline broke."""
+        """Next useful results, or None. Raises Dead if the pipeline broke."""
         end = time.monotonic() + timeout
         while True:
             try:
                 msg, buf = self.inq.get(timeout=max(0, min(0.02, end - time.monotonic())))
-                if msg["epoch"] == self.epoch and msg["gen"] == self.gen:
-                    self.flight.popleft()
+                if msg["epoch"] == self.epoch and self.flight.pop(msg["id"], None):
                     self.sent_at = time.monotonic()
-                    return msg["p"], msg["n"], net.unpack(buf, (msg["n"], self.ends.cfg.d))
+                    return msg["segs"], buf
             except queue.Empty:
                 self._check()
                 if self.flight and time.monotonic() - self.sent_at > 60:
@@ -1059,120 +1274,116 @@ class Head:
                 if time.monotonic() >= end:
                     return None
 
-    def _prefill(self, start, halting=False):
-        """Push committed tokens (all but the last) through every layer."""
-        n, at = len(self.T) - 1, start
-        while at < n or self.flight:
-            while at < n and len(self.flight) <= 2 * len(self.devs):      # few enough to stop soon
-                self._send(at, self.T[at:min(at + CHUNK, n)])
-                at = min(at + CHUNK, n)
-            r = self._recv(0.1)
-            if r:
-                self.ctag[r[0]:] = [self.gen] * r[1]
-            self.reading = (len(self.ctag), n) if n - start > CHUNK else None
-            self.tick()
-            if self.halt and halting:
-                break
-        self.reading = None
-
-    def generate(self, prompt, max_new, mode="pipe", k=3, on_loss="raid", hook=None, eos=None, emit=None, taste=None,
-                 odds=False):
-        """mode: plain (no guessing) | sync (guess k, wait) | pipe (send guesses
-        without waiting, so every device works at the same time).
-        taste: see model.choose. odds: remember how sure the model was, in self.odds.
-        Setting self.halt ends it early."""
-        eos = self.eos if eos is None else eos
-        same = 0                              # an earlier turn may cover the start
-        for a, b in zip(self.T[:len(self.ctag)], prompt[:-1]):
-            if a != b:
-                break
-            same += 1
-        self.T, self.ctag = list(prompt), self.ctag[:same]
-        self._replicate()
-        self.stamps, self.stats, self.reused = [], dict(chunks=0, misses=0, guessed=0, accepted=0), same
-        self.events, self.odds = [], []
-        t0 = time.monotonic()
-        try:
-            self._cancel()
-            self._prefill(same, True)
-        except Dead:
-            self.ctag = self.ctag[:same]
-            self.recover("restart")
-        self.t_prefill = time.monotonic() - t0
-        goal = min(len(prompt) + max_new, self.ctx - 16)
-        guess, sent, epoch = [], len(self.T) - 1, self.epoch
-        self.t_start = time.monotonic()
+    def _feed(self):
+        """Give the devices something to do. False if they have enough."""
+        busy = self.busy
+        if len(busy) == 1:
+            return self._feed_one(busy[0])
+        did, D = False, len(self.devs)
+        for l in busy:                        # no new guesses: the words of the others fill the gaps
+            l.guess = l.guess[:max(0, l.sent - len(l.T))]
         while True:
-            try:
-                if hook:
-                    hook(self)
-                if self.halt:
-                    self._cancel()
-                    self.halt, self.t_end = False, time.monotonic()
-                    out = self.T[len(prompt):]
-                    self.T = self.T[:len(self.ctag) + 1]      # stopped before the prompt was read
-                    self.ctag = self.ctag[:len(self.T) - 1]
-                    return out
-                self._join_step()
-                if self.epoch != epoch:
-                    guess, sent, epoch = [], len(self.T) - 1, self.epoch
-                room = len(self.flight) < (len(self.devs) + 1 if mode == "pipe" else 1)
-                seq_len = len(self.T) + len(guess)
-                pending = seq_len - sent
-                can = mode != "plain" and seq_len < self.ctx - 8
-                if mode == "pipe":
-                    ready = pending >= k or (pending and not self.flight)
-                else:
-                    ready = pending and (not can or pending > k)
-                if room and ready:
-                    self._send(sent, (self.T + guess)[sent:])
-                    self.stats["chunks"] += 1
-                    sent = seq_len
-                    r = self._recv(0)
-                elif room and can:
-                    guess += self.drafter.draft(self.T + guess, 1, taste, lambda: self.tick() or self.halt)
-                    self.stats["guessed"] += 1
-                    r = self._recv(0)
-                else:
-                    r = self._recv(0.5)
-                while r:
-                    p, n, h = r
-                    now, miss, fresh = time.monotonic(), False, []
-                    self.ctag[p:] = []
-                    for row in self.ends.logits(h):
-                        y = choose(row, taste, len(self.T))
-                        if odds:
-                            self.odds.append(_odds(row, y))
-                        self.ctag.append(self.gen)
-                        self.T.append(y)
-                        self.stamps.append(now)
-                        fresh.append(y)
-                        if guess and guess[0] == y:
-                            guess.pop(0)
-                            self.stats["accepted"] += 1
-                        elif guess:
-                            miss = True
-                        if len(self.T) >= goal or y == eos or miss:
-                            break
-                    self._replicate()
-                    if emit:
-                        emit(fresh)
-                    if len(self.T) >= goal or fresh[-1] == eos:
-                        self._cancel()
-                        self.t_end = now
-                        return self.T[len(prompt):]
-                    if miss:
-                        self.stats["misses"] += 1
-                        self._cancel()
-                        guess, sent = [], len(self.T) - 1
-                    r = self._recv(0)
-            except Dead:
-                self.recover(on_loss)
-                guess, sent, epoch = [], len(self.T) - 1, self.epoch
+            write = sorted((l for l in busy if l.sent == l.place), key=lambda l: l.turn)
+            read = sorted((l for l in busy if l.sent < l.place), key=lambda l: l.turn)
+            writers = sum(l.sent >= l.place for l in busy)
+            reading = sum(r for r, _ in self.flight.values())
+            if write and len(self.flight) - reading < D:      # as many frames as devices: all of them work,
+                now = write[:-(-writers // D)]                # and words gather while they wait for their turn
+                self._send([(l, l.T[l.sent:], 1) for l in now])
+            elif read and reading < (max(1, D - 1) if writers else 2 * D + 1):
+                self._send([self._read(read[0], SIP if writers else CHUNK)])
+            else:
+                return did
+            did = True
 
-    def kv_hashes(self, n):
+    @staticmethod
+    def _read(l, most):
+        """The next words of a question, cut where they are always cut. An answer that has
+        begun is read as it was written, so that it goes on with exactly the same words."""
+        return l, l.T[l.sent:l.sent + min(block(l.sent, l.asked, most), l.place - l.sent)], 0
+
+    def _feed_one(self, l):
+        """Only one conversation: guess its next words, and send them on trust."""
+        D = len(self.devs)
+        if l.sent < l.place:
+            if len(self.flight) > 2 * D:      # few enough to stop soon
+                return False
+            self._send([self._read(l, CHUNK)])
+            return True
+        full = len(l.T) + len(l.guess)
+        pending, can = full - l.sent, l.mode != "plain" and full < self.ctx - 8
+        room, sure = len(self.flight) < (D + 1 if can else 1), l.sent == l.place and not l.guess
+        if sure or room and pending and (pending >= l.k or not self.flight):
+            self._send([(l, (l.T + l.guess)[l.sent:], pending)])
+            return True
+        if room and can:
+            new = self.drafter.draft(l.T + l.guess, 1, l.taste, lambda: self.tick() or l.halt or not self.inq.empty())
+            l.guess += new
+            l.stats["guessed"] += len(new)
+            return True
+        return False
+
+    def _take(self, segs, buf):
+        """Results came back: the next word for each conversation that was in the frame."""
+        total, row, use = sum(k for *_, k in segs), 0, []
+        h = net.unpack(buf, (total, self.ends.cfg.d)) if total else None
+        for p, n, gen, k in segs:
+            l = self.lanes[p // self.ctx]
+            if l.on and l.gen == gen:
+                l.C[p - l.at:] = [gen] * (n - k)
+                l.ver += 1
+                if k:
+                    use.append((l, h[row:row + k]))
+                left = l.place - len(l.C)
+                l.reading = (len(l.C), l.place) if left > 0 and l.place - l.reused > CHUNK else None
+            row += k
+        if use:
+            scores = self.ends.logits(torch.cat([x for _, x in use])).split([len(x) for _, x in use])
+            now = time.monotonic()
+            for (l, _), rows in zip(use, scores):
+                self._words(l, rows, now)
+        self._replicate()
+
+    def _words(self, l, rows, now):
+        miss, fresh = False, []
+        for row in rows:
+            y = choose(row, l.taste, len(l.T))
+            if l.odds is not None:
+                l.odds.append(_odds(row, y))
+            l.C.append(l.gen)
+            l.T.append(y)
+            l.stamps.append(now)
+            fresh.append(y)
+            if l.guess and l.guess[0] == y:
+                l.guess.pop(0)
+                l.stats["accepted"] += 1
+            elif l.guess:
+                miss = True
+            if len(l.T) >= l.goal or y == l.eos or miss:
+                break
+        l.t_first = l.t_first or now
+        l.stamp()
+        if l.emit:
+            l.emit(fresh)
+        if len(l.T) >= l.goal or fresh[-1] == l.eos:
+            self._end(l)
+        elif miss:
+            l.stats["misses"] += 1
+            self._cancel([l])
+
+    def generate(self, prompt, max_new, hook=None, **kw):
+        """One answer, from start to end."""
+        self.events = []
+        l = self.ask(prompt, max_new, **kw)
+        while l.on:
+            if hook:
+                hook(self)
+            self.step()
+        return l.out
+
+    def kv_hashes(self, n, lane=None):
         for d in self.devs:
-            d.conn.send(dict(t="hash", n=n))
+            d.conn.send(dict(t="hash", at=(lane or self.lane).at, n=n))
         return {int(i): h for a in self._wait("hash", [d.id for d in self.devs]).values()
                 for i, h in a["h"].items()}
 

@@ -1,5 +1,10 @@
 """A slice of a Llama-family model: layers [lo, hi) plus their KV cache.
 
+The cache is one long strip, cut into lanes of ctx places: lane i has the places from
+i * ctx on, and each lane holds one conversation. Words of several conversations go
+through the layers together, because reading the weights once for all of them is
+much faster than once for each; every word still sees only its own lane.
+
 Every KV position carries a tag: the generation number of the chunk that wrote
 it. A position is valid only if its tag equals the generation that committed the
 token there. That one rule is what makes rollback, replay and failover safe.
@@ -16,7 +21,7 @@ import numpy as np
 from . import experts
 
 DT = torch.bfloat16
-FEW = 16                                      # up to so many words at once are guesses, not reading
+BLOCK = 32                                    # long texts are read in blocks that start at multiples of this
 KINDS = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "U8": torch.uint8,
          "U16": torch.uint16, "U32": torch.uint32}
 
@@ -100,11 +105,19 @@ def matrix(f, name, dt):
     return Full(f.get(name).to(dt))
 
 
+def block(at, asked, most):
+    """How many words to read next, from place at in a conversation. What was asked is read
+    in whole blocks, and what was answered never as one, because it was not written so."""
+    if at < asked:
+        return min(at // BLOCK * BLOCK + most, asked) - at
+    return BLOCK - at % BLOCK - (at % BLOCK == 0)
+
+
 class Slice:
     """Layers [lo, hi), able to grow or shrink while a conversation is live."""
 
-    def __init__(self, path, lo, hi, ctx=2048, dtype=DT, budget=None, pool=None):
-        self.cfg, self.ctx, self.dt = Config(path), ctx, dtype
+    def __init__(self, path, lo, hi, ctx=2048, dtype=DT, budget=None, pool=None, lanes=1):
+        self.cfg, self.ctx, self.dt, self.size = Config(path), ctx, dtype, ctx * lanes
         c = self.cfg
         inv = 1.0 / (c.theta ** (torch.arange(0, c.hd, 2).float() / c.hd))
         ang = torch.outer(torch.arange(ctx).float(), inv)
@@ -112,7 +125,7 @@ class Slice:
         self.w, self.kv, self.pool, self.seen = {}, {}, None, None
         if c.experts:                         # pool: who works out the experts
             self.pool = pool or experts.Local(experts.Store(path, c, budget))
-        self.tags = torch.full((ctx,), -1, dtype=torch.int32)
+        self.tags = torch.full((self.size,), -1, dtype=torch.int32)
         self.load(range(lo, hi))
         self.lo, self.hi = lo, hi
 
@@ -133,7 +146,12 @@ class Slice:
         c = self.cfg
         for i in layers:
             if i not in self.kv:
-                self.kv[i] = torch.zeros(2, c.kvh, self.ctx, c.hd, dtype=self.dt)
+                self.kv[i] = torch.zeros(2, c.kvh, self.size, c.hd, dtype=self.dt)
+
+    def resize(self, size):
+        """Room for another number of words. Forgets the ones it had."""
+        self.size, self.tags = size, torch.full((size,), -1, dtype=torch.int32)
+        self.kv.clear()
 
     def drop(self, layers):
         for i in layers:
@@ -141,45 +159,52 @@ class Slice:
                 self.pool.drop(i)
             self.kv.pop(i, None)
 
-    def _rot(self, x, p, n):
-        cos, sin = self.cos[p:p + n], self.sin[p:p + n]
+    def _rot(self, x, at):
+        """at: where in its conversation each word is."""
+        cos, sin = self.cos[at], self.sin[at]
         x = x.float()
         a, b = x.chunk(2, -1)
         return (x * cos + torch.cat([-b, a], -1) * sin).to(DT).to(self.dt)
 
     @torch.inference_mode()
-    def forward(self, x, p, layers=None):
-        """x: (n, d) activations for positions p..p+n. Overwrites KV from p on."""
-        c, n = self.cfg, x.shape[0]
+    def forward(self, x, segs, layers=None):
+        """x: activations, one row a word. segs: which places they belong to, as
+        [(p, n), ...] in the order of the rows, at most one for each lane; or just p.
+        Overwrites the KV of a lane from p on."""
+        c, total = self.cfg, x.shape[0]
+        segs = [(segs, total)] if isinstance(segs, int) else segs
         layers = range(self.lo, self.hi) if layers is None else layers
         self.ensure_kv(layers)
-        x = x.to(self.dt)
-        mask, alone = None, n <= FEW
-        if not alone:
-            mask = torch.ones(n, p + n, dtype=torch.bool).tril(p)
+        x, at, parts, r = x.to(self.dt), [], [], 0
+        for p, n in segs:
+            base = p // self.ctx * self.ctx
+            at += range(p - base, p - base + n)
+            cuts, j = [], 0                   # a whole block together, all else word by word: so the
+            while j < n:                      # result depends on nothing but the words before it
+                at0 = p - base + j
+                k = BLOCK if at0 % BLOCK == 0 and j + BLOCK <= n else 1
+                cuts.append((r + j, r + j + k, at0 + k, torch.ones(k, at0 + k, dtype=torch.bool).tril(at0) if k > 1 else None))
+                j += k
+            parts.append((r, r + n, base, p, n, cuts))
+            r += n
         for i in layers:
             w = self.w[i]
             y = rms(x, w["n1"], c.eps)
-            q = w["q"].multiply(y).view(n, c.h, c.hd)
-            k = w["k"].multiply(y).view(n, c.kvh, c.hd)
-            v = w["v"].multiply(y).view(n, c.kvh, c.hd).transpose(0, 1)
+            q = w["q"].multiply(y).view(total, c.h, c.hd)
+            k = w["k"].multiply(y).view(total, c.kvh, c.hd)
+            v = w["v"].multiply(y).view(total, c.kvh, c.hd).transpose(0, 1)
             if "qn" in w:                     # Qwen3 normalises queries and keys
                 q, k = rms(q, w["qn"], c.eps), rms(k, w["kn"], c.eps)
-            q, k = q.transpose(0, 1), k.transpose(0, 1)
-            kv = self.kv[i]
-            kv[0, :, p:p + n] = self._rot(k, p, n)
-            kv[1, :, p:p + n] = v.to(DT)
-            K, V = kv[0, :, :p + n], kv[1, :, :p + n]
-            if c.kvh != c.h:
-                r = c.h // c.kvh
-                K, V = K.repeat_interleave(r, 0), V.repeat_interleave(r, 0)
-            q = self._rot(q, p, n)
-            if alone:                         # word by word: guessing ahead cannot change even the last bit
-                a = torch.cat([F.scaled_dot_product_attention(q[None, :, j:j + 1], K[None, :, :p + j + 1], V[None, :, :p + j + 1])[0]
-                               for j in range(n)], 1)
-            else:
-                a = F.scaled_dot_product_attention(q[None], K[None], V[None], attn_mask=mask)[0]
-            x = x + w["o"].multiply(a.transpose(0, 1).reshape(n, c.h * c.hd))
+            q, k, v = self._rot(q.transpose(0, 1), at), self._rot(k.transpose(0, 1), at), v.to(DT)
+            kv, a = self.kv[i], []
+            for r, e, base, p, n, cuts in parts:
+                kv[0, :, p:p + n], kv[1, :, p:p + n] = k[:, r:e], v[:, r:e]
+                K, V = kv[0, :, base:p + n], kv[1, :, base:p + n]
+                if c.kvh != c.h:
+                    K, V = K.repeat_interleave(c.h // c.kvh, 0), V.repeat_interleave(c.h // c.kvh, 0)
+                a += [F.scaled_dot_product_attention(q[None, :, b:f], K[None, :, :m], V[None, :, :m], attn_mask=mask)[0]
+                      for b, f, m, mask in cuts]
+            x = x + w["o"].multiply(torch.cat(a, 1).transpose(0, 1).reshape(total, c.h * c.hd))
             y = rms(x, w["n2"], c.eps)
             if self.pool:
                 x = x + experts.mix(y, w["router"], c, i, self.pool, self.seen)
