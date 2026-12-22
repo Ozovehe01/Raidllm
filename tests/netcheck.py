@@ -17,7 +17,7 @@ def fails(kind, f):
 def fresh(): P.next_ok = 0
 wrong = lambda: f"{(int(P.code) + 1) % 10**6:06d}"
 
-b = pair.announce(srv.port, 17421, dict(name="Main-PC", cluster=T.d["cluster"]))
+b = pair.announce(srv.port, 17421, lambda: dict(name="Main-PC", cluster=T.d["cluster"], uid=T.d["cluster"], term=1, machines=1, steady=True))
 f = pair.look(17421, 1); assert f[0]["name"] == "Main-PC" and f[0]["addr"][1] == srv.port; print("found on the network:", f[0]["name"])
 first = P.code
 r = pair.pair(A, f"{first[:3]} {first[3:]}", "Old\x1b[31m-Laptop"); assert asked[-1] == "Old[31m-Laptop"; print("right code + yes: paired; control characters stripped from the name")
@@ -66,5 +66,29 @@ l = socket.create_server(("127.0.0.1", 0)); threading.Thread(target=mitm, args=(
 gone = threading.Event()
 c = net.dial(l.getsockname(), r["id"], key, print, lambda c: gone.set()).start()
 c.send(dict(t="secret"), b"hello" * 100); assert gone.wait(5); assert len(got) == 1; print("tampered message: rejected, connection dropped")
+
+# stand-ins: F and C are paired with Main; C leads while Main is away
+from raidllm.succession import Door, Me, cid, knock, strength
+from raidllm.worker import Session
+cl = T.d["cluster"]; f, fk, _ = T.add("F"); cc, ck, _ = T.add("C")
+main_door = Door(cl, "Main-PC", cl, trusted=T); C = Door(cc, "C", cl); C.table = main_door.table_for(cc)
+class Lead:
+    seen = []
+    def _on_msg(s, c, m, b): s.seen.append(C.who(c.id)); c.send(dict(t="welcome", id=1))
+    def _on_close(s, c): pass
+no = lambda *a: None; hi = dict(t="hello"); F = Me(f, f, bytes.fromhex(fk), cl); at = dict(uid=cc, name="C", addr=("127.0.0.1", C.port))
+assert knock(F, at, hi, no, no) == "notyet"; print("a stand-in that does not lead yet says so")
+C.head = Lead(); assert hasattr(knock(F, at, hi, no, no), "send") and Lead.seen[-1] == (f, "F"); print("follower and stand-in recognise each other without the main device")
+M = Me(cl, "00" * 16, os.urandom(32), cl); M.vault = T; assert hasattr(knock(M, at, hi, no, no), "send") and Lead.seen[-1][0] == cl; print("the returning main device is recognised too")
+fails(net.BadKey, lambda: knock(Me(f, f, os.urandom(32), cl), at, hi, no, no)); print("someone posing as the follower: refused")
+fake = Door(cc, "C", cl); fake.table = {cid(f): dict(uid=f, name="F", key=os.urandom(32).hex())}; fake.head = Lead()
+fails(net.BadKey, lambda: knock(F, dict(at, addr=("127.0.0.1", fake.port)), hi, no, no)); print("someone posing as the stand-in: refused")
+assert not any(k in json.dumps(C.table) for k in (fk, ck, T.d["devices"][r["id"]]["key"])); print("a stand-in never learns the others' own keys")
+assert not F.trusts(cc); F.learn(dict(order=[at], term=1, leader=dict(uid=cl, name="Main-PC", addr=["x", 1]))); assert F.trusts(cc) and not F.trusts(r["id"]); print("only devices the main one named may lead")
+T.remove("F"); C.table = main_door.table_for(cc); fails(net.BadKey, lambda: knock(F, at, hi, no, no)); print("a removed device cannot come back through a stand-in")
+s = Session.__new__(Session); orders = []; s.on_msg = lambda c, m, b: orders.append(m["t"])
+for t in ("handover", "line", "bye", "model", "adopt", "config", "welcome", "fwd"): s.on_peer(None, dict(t=t), None)
+assert orders == ["fwd"]; print("another helper cannot give orders, only pass work along")
+k = lambda m, s, t: strength(dict(machines=m, steady=s, term=t)); assert k(3, False, 2) > k(1, True, 1) > k(1, False, 5) > k(1, False, 2); print("rival leaders: more devices win, then the original, then the latest")
 assert T.remove("OLD[31m-laptop") == [r["id"]]; fails(net.BadKey, lambda: net.dial(A, r["id"], key, print)); print("removed device: refused")
-assert pair.Trusted().d["devices"] == {}; print("ALL PASSED")
+T.remove("C"); assert pair.Trusted().d["devices"] == {}; print("ALL PASSED")

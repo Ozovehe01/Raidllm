@@ -25,12 +25,14 @@ torch.set_num_threads(1)
 from tokenizers import Tokenizer
 from raidllm import fetch, pair, q4
 from raidllm.head import Head
+from raidllm.succession import Door
 MODEL = os.environ.get("MODEL", "smollm2-1.7b")
 q4.warmup(1)
 tok = Tokenizer.from_file(fetch.folder(MODEL) + "/tokenizer.json").compile()
-trusted = pair.Trusted()
-h = Head(trusted, ctx=1536, say=lambda s: print("  note:", s, flush=True))
-beacon = pair.announce(h.port, FIND, dict(name="Main", cluster=trusted.d["cluster"]))
+trusted = pair.Trusted(); uid = trusted.d["cluster"]
+door = Door(uid, "Main", uid, trusted=trusted)
+h = Head(door, ctx=1536, say=lambda s: print("  note:", s, flush=True))
+h.open(); beacon = pair.announce(h.port, FIND, h.beacon)
 T0 = time.monotonic(); h.use(MODEL); print(f"main loaded {MODEL} in {time.monotonic() - T0:.1f}s", flush=True)
 procs = {}
 
@@ -38,7 +40,7 @@ def device(name, core, **env):
     id, key, _ = trusted.add(name)            # pairing itself is covered by netcheck.py
     d, c = home(name), trusted.d["cluster"]
     json.dump({c: dict(id=id, key=key, name=name, main="Main", cluster=c, once=False, addr=["127.0.0.1", 9])}, open(d + "/known.json", "w"))
-    procs[name] = subprocess.Popen([sys.executable, "-m", "raidllm", "join", "--threads", "1"], cwd=ROOT,
+    procs[name] = subprocess.Popen([sys.executable, "-m", "raidllm", "join", "--threads", "1"], cwd=ROOT, start_new_session=True, stdin=subprocess.PIPE,
         env=dict(os.environ, RAIDLLM_HOME=d, NUMBA_NUM_THREADS="1", **env), preexec_fn=lambda: os.sched_setaffinity(0, {core}),
         stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
 
@@ -76,11 +78,11 @@ try:
             if n >= 6 and "t" not in st and not h.flight:
                 st["hash"] = h.kv_hashes(n0); st["t"] = time.monotonic()
                 for v in victims:
-                    os.kill(procs[v].pid, signal.SIGSTOP if what == "freeze" else signal.SIGKILL)
+                    os.killpg(procs[v].pid, signal.SIGSTOP if what == "freeze" else signal.SIGKILL)
                 if what == "memory":
                     device("D", 3)
             if what == "freeze" and h.events and "woke" not in st:
-                st["woke"] = time.monotonic(); os.kill(procs[victims[0]].pid, signal.SIGCONT)
+                st["woke"] = time.monotonic(); os.killpg(procs[victims[0]].pid, signal.SIGCONT)
         out = h.generate(ids, N, mode="plain", eos=-1, hook=hook)
         gaps = [b - a for a, b in zip(h.stamps, h.stamps[1:])]
         print(json.dumps(dict(scenario=what, same_output=out == ref, longest_pause=round(max(gaps), 2), layout=layout())), flush=True)
@@ -98,5 +100,7 @@ try:
         print("  next question:", repr(tok.decode(o)), flush=True)
 finally:
     h.close()
-    for p in procs.values(): p.kill()
+    for p in procs.values():
+        try: os.killpg(p.pid, signal.SIGKILL)
+        except OSError: pass
     print(f"  whole test took {time.monotonic() - T00:.0f}s", flush=True); import shutil; shutil.rmtree(BASE, ignore_errors=True)

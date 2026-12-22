@@ -46,9 +46,9 @@ def _exact(s, n):
     return b
 
 
-def _handshake(s, client, id=None, key=None, lookup=None):
+def _handshake(s, client, id=None, key=None, lookup=None, wait=5):
     """The dialling side names itself; the other side looks up the shared key."""
-    s.settimeout(5)
+    s.settimeout(wait)
     me = X25519PrivateKey.generate()
     mine = me.public_key().public_bytes_raw()
     if client:
@@ -160,7 +160,7 @@ class Conn:
 def dial(addr, id, key, on_msg, on_close=None, timeout=3.0):
     s = socket.create_connection((addr[0], int(addr[1])), timeout=timeout)
     try:
-        return Conn(s, *_handshake(s, True, id, key), on_msg, on_close)
+        return Conn(s, *_handshake(s, True, id, key, wait=max(timeout, 0.5)), on_msg, on_close)
     except BaseException:
         s.close()
         raise

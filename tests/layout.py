@@ -18,7 +18,7 @@ for _ in range(1500):
     for i in range(len(v)):
         h = heirs(v, i); assert sum(b - a for _, a, b in h) == v[i].n * bool(h)
     # a newcomer joining live never breaks the chain
-    h = Head.__new__(Head); h.devs = [d for d, *_ in q]; h.known, h.local, h.exposed = {}, None, [1]
+    h = Head.__new__(Head); h.devs = [d for d, *_ in q]; h.known, h.watch, h.uid, h.exposed = {}, {}, "main", [1]
     for d, lo, hi in q: d.lo, d.hi = lo, hi
     class E: pass
     h.ends = E(); h.ends.cfg = E(); h.ends.cfg.L = L
@@ -30,7 +30,7 @@ print(f"{tested} clusters: {before} had a device its neighbours could not replac
 moved = 0
 for _ in range(1500):                         # rebalancing between living devices
     L = 36; n = random.randint(2, 4); cut = sorted(random.sample(range(1, L), n - 1)); b = [0] + cut + [L]
-    h = Head.__new__(Head); h.known, h.local, h.devs = {}, None, []
+    h = Head.__new__(Head); h.known, h.watch, h.uid, h.devs = {}, {}, "main", []
     for i in range(n): d = D(i, random.randint(b[i + 1] - b[i], L), random.choice((5, 10, 20))); d.lo, d.hi = b[i], b[i + 1]; h.devs.append(d)
     w0, c0 = weak([(d, d.lo, d.hi) for d in h.devs]), max(d.n * d.ms for d in h.devs); s = h._shift()
     if s:

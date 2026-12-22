@@ -18,7 +18,7 @@ def weigh(name, devices, ctx, main_free_disk):
     """devices: [(info, is_main)]. info comes from each device's own report."""
     m = fetch.CATALOG[name]
     L, per, params = m["shape"]["L"], fetch.layer_ram(m, ctx), fetch._params(m)
-    share, sims, why = fetch.share_size(m), [], None
+    share, sims, why = fetch.share_size(m) + fetch.lead_size(m), [], None
     for i, (info, is_main) in enumerate(devices):
         room = usable(info["ram"] - (fetch.head_ram(m, ctx) if is_main else 0))
         cap = int(min(L, room // per))

@@ -13,6 +13,7 @@ from spake2 import SPAKE2_A, SPAKE2_B
 from spake2.spake2 import SPAKEError
 from .fetch import HOME
 from .net import PAIR, _exact
+from .succession import strength
 
 ASK = b"RAIDLLM-WHERE-3"
 
@@ -195,8 +196,10 @@ def pair(addr, code, name, waiting=lambda: None):
 
 # ---- finding each other. Answers are only hints: the keys decide who is real.
 def announce(port, udp_port, info):
-    """Answer 'is there a main device here?' on the local network."""
+    """info() describes the leader. Answer 'is there a main device here?' on the local network."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    if os.name == "posix":
+        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", udp_port))
 
     def run():
@@ -204,7 +207,7 @@ def announce(port, udp_port, info):
             try:
                 b, who = s.recvfrom(64)
                 if b == ASK:
-                    s.sendto(json.dumps(dict(info, port=port)).encode(), who)
+                    s.sendto(json.dumps(dict(info(), port=port)).encode(), who)
             except OSError:
                 if s.fileno() < 0:
                     return
@@ -212,8 +215,9 @@ def announce(port, udp_port, info):
     return s
 
 
-def look(udp_port, seconds=1.5, cluster=None):
-    """Ask the local network. Returns [{name, cluster, addr}]."""
+def look(udp_port, seconds=1.5, cluster=None, every=False):
+    """Ask the local network. Returns who leads each cluster, or with every=True
+    also rivals that a split network left behind."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
     s.setsockopt(socket.SOL_SOCKET, socket.SO_BROADCAST, 1)
     s.settimeout(0.2)
@@ -230,13 +234,21 @@ def look(udp_port, seconds=1.5, cluster=None):
             try:
                 b, who = s.recvfrom(1024)
                 r = json.loads(b)
-                key = str(r["cluster"])[:32]
+                key = (str(r["cluster"])[:32], str(r["uid"])[:32])
                 if key not in found or found[key]["addr"][0].startswith("127."):
-                    found[key] = dict(name=clean(r["name"]), cluster=key, addr=[who[0], int(r["port"])])
-                if cluster == key:
-                    break
+                    found[key] = dict(name=clean(r["name"]), cluster=key[0], uid=key[1], addr=[who[0], int(r["port"])],
+                                      term=int(r["term"]), machines=int(r["machines"]), steady=bool(r["steady"]))
+                    if cluster == key[0]:     # leave rivals a moment to answer too
+                        end = min(end, time.monotonic() + 0.4)
             except (OSError, ValueError, KeyError, TypeError):
                 pass
     finally:
         s.close()
-    return list(found.values())
+    out = [f for f in found.values() if cluster in (None, f["cluster"])]
+    if every:
+        return out
+    best = {}
+    for f in out:
+        if f["cluster"] not in best or strength(f) > strength(best[f["cluster"]]):
+            best[f["cluster"]] = f
+    return list(best.values())

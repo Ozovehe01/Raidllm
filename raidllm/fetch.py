@@ -4,7 +4,7 @@ Models are downloaded piece by piece, checked against pinned checksums,
 compressed, and split into one file per layer. Each downloaded piece is deleted
 once used, so a 16 GB model never needs 16 GB of disk.
 """
-import hashlib, json, os, sys, time, urllib.request
+import hashlib, json, os, re, sys, time, urllib.request
 import torch
 from safetensors.torch import save_file
 
@@ -35,6 +35,12 @@ def layer_ram(m, ctx):
 def share_size(m):
     """What every device has to store on disk."""
     return m["shape"]["L"] * _params(m) * (0.625 if m["q4"] else 2)
+
+
+def lead_size(m):
+    """Extra disk that lets a device stand in for the main one."""
+    s, g = m["shape"], CATALOG[m["guesser"]]
+    return s["vocab"] * s["d"] * 2.625 + share_size(g) + g["shape"]["vocab"] * g["shape"]["d"] * 2.625
 
 
 def head_ram(m, ctx):
@@ -114,9 +120,38 @@ def _download(repo, file, size, digest, to, label):
 
 
 # ---- preparing
+EXTRA = ("head.safetensors", "tokenizer.json")      # needed only by a device that leads
+
+
 def manifest(name):
+    """{file: [size, checksum]} of a prepared model, or None."""
     p = os.path.join(folder(name), "manifest.json")
-    return json.load(open(p)) if os.path.exists(p) else None
+    if not os.path.exists(p):
+        return None
+    m = json.load(open(p))
+    new = [f for f in EXTRA if f not in m]
+    if new:                                   # prepared by an earlier version
+        m.update({f: [os.path.getsize(os.path.join(folder(name), f)), sha(os.path.join(folder(name), f))] for f in new})
+        save_manifest(name, m)
+    return m
+
+
+def save_manifest(name, m):
+    p = os.path.join(folder(name), "manifest.json")
+    part = f"{p}.{os.getpid()}"
+    with open(part, "w") as f:
+        json.dump(m, f)
+    os.replace(part, p)
+
+
+def layers_only(m):
+    return {f: v for f, v in m.items() if f not in EXTRA}
+
+
+def safe(name, files):
+    """File names come from another device: nothing outside the model's folder."""
+    return bool(re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name)) and all(
+        f in EXTRA or re.fullmatch(r"config\.json|layer-\d{3}\.safetensors", f) for f in files)
 
 
 def _write(path, file, tensors):
@@ -199,11 +234,8 @@ def prepare(name, say=print):
     say("  Checking...")
     out = {f: [os.path.getsize(os.path.join(path, f)), sha(os.path.join(path, f))]
            for f in sorted(os.listdir(path))
-           if f == "config.json" or f.startswith("layer-") and f.endswith(".safetensors")}
-    if len(out) != m["shape"]["L"] + 1 or missing("head.safetensors"):
+           if f == "config.json" or f in EXTRA or f.startswith("layer-") and f.endswith(".safetensors")}
+    if len(out) != m["shape"]["L"] + 3:
         raise SystemExit("The model is incomplete. Run this again.")
-    p = os.path.join(path, "manifest.json")
-    with open(p + ".part", "w") as f:
-        json.dump(out, f)
-    os.replace(p + ".part", p)
+    save_manifest(name, out)
     return path

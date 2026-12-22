@@ -7,6 +7,7 @@ import hashlib, os, queue, secrets, threading, time
 from collections import deque
 from itertools import permutations
 from . import fetch, net
+from .succession import spare
 from .model import Drafter, Ends
 
 CHUNK = 128
@@ -20,10 +21,34 @@ class NoRoom(Exception):
     """The remaining devices cannot hold the model."""
 
 
-class Dev:
-    def __init__(self, id, conn, name, port, info):
+class Moved(Exception):
+    """Another device leads from now on. args[0] describes it."""
+
+
+class _Gone:
+    """Stands in for the connection of a device that did not follow."""
+    ip, closed, backlog, id = "0.0.0.0", True, 0, ""
+
+    def send(self, *a):
+        pass
+
+    def close(self):
+        pass
+
+
+class Watch:
+    """A device that keeps a copy of our state and could replace us."""
+
+    def __init__(self, conn, uid, name, port):
         ip = net.my_ip() if conn.ip.startswith("127.") else conn.ip
-        self.id, self.conn, self.name, self.addr = id, conn, name, (ip, port)
+        self.conn, self.uid, self.name, self.addr = conn, uid, name, (ip, port)
+        self.able, self.seen, self.T, self.C, self.sent = False, time.monotonic(), [], [], None
+
+
+class Dev:
+    def __init__(self, id, conn, name, port, info, uid=None):
+        ip = net.my_ip() if conn.ip.startswith("127.") else conn.ip
+        self.id, self.conn, self.name, self.addr, self.uid = id, conn, name, (ip, port), uid
         self.lo = self.hi = 0
         self.ms, self.cap, self.info = 1.0, 0, info
         self.links, self.progress, self.failed, self.direct = set(), None, None, True
@@ -110,32 +135,155 @@ def arrange(p, main=None):
     return best[1]
 
 
-class Head:
-    """trusted: pair.Trusted. local: (name, id, key) of a helper on this same device."""
+def _same(a, b):
+    """Length of the common start of two lists."""
+    n = min(len(a), len(b))
+    if a[:n] == b[:n]:
+        return n
+    return next(i for i in range(n) if a[i] != b[i])
 
-    def __init__(self, trusted, local=None, port=0, ctx=4096, mirror=True, timeout=1.0,
-                 say=lambda s: None, pairing=None):
-        self.trusted, self.local, self.ctx, self.mirror_on = trusted, local, ctx, mirror
+
+class Head:
+    """door: how others reach this device. original: the main device people paired
+    with, as opposed to one standing in for it."""
+
+    def __init__(self, door, ctx=4096, mirror=True, timeout=1.0, say=lambda s: None, original=True, term=1):
+        self.door, self.uid, self.ctx, self.mirror_on = door, door.uid, ctx, mirror
+        self.original, self.term, self.slept, self.moved = original, term, False, None
         self.timeout, self.say = timeout + 2 * net.LAT, say
         self.ends = self.drafter = self.current = None
         self.inq, self.acks, self.arrivals = queue.Queue(), queue.Queue(), queue.Queue()
-        self.known, self.nid, self.mid, self.lock = {}, 0, 0, threading.Lock()
+        self.known, self.nid, self.mid, self.lock = {}, 0, 0, threading.RLock()
         self.secret = secrets.token_bytes(32)
         self.epoch, self.gen, self.suspect = 0, 0, None
         self.devs, self.spares, self.events, self.joining = [], [], [], None
         self.T, self.ctag, self.flight = [], [], deque()
         self.exposed, self.calm = [], -1
+        self.watch, self.version, self.redo = {}, 0, False
+        self.turn = dict(state="new")         # what the person is waiting for
+        self.expect, self.names = {}, {}
         self.stop = False
-        self.lis = net.Listener(self._key, self._on_msg, self._on_close, port, pairing=pairing,
-                                on_bad=lambda ip: say(f"Refused a device at {ip} that is not paired."))
-        self.port = self.lis.port
+        self.port = door.port
+
+    def open(self):
+        """Let others in."""
+        self.door.head = self
         threading.Thread(target=self._heartbeat, daemon=True).start()
 
-    def _key(self, id):
-        return bytes.fromhex(self.local[2]) if self.local and id == self.local[1] else self.trusted.key(id)
-
     def is_local(self, d):
-        return bool(self.local) and d.conn.id == self.local[1]
+        return d.uid == self.uid
+
+    def beacon(self):
+        """What the local network may know about us."""
+        with self.lock:
+            others = {d.uid for d in self.known.values() if not d.gone and not self.is_local(d)}
+        return dict(name=self.door.name, cluster=self.cluster, uid=self.uid, term=self.term,
+                    machines=1 + len(others), steady=self.original and not self.slept)
+
+    @property
+    def cluster(self):
+        return self.uid if self.original else self.door.cluster
+
+    # ---- being replaceable: a live copy of our state on every able device
+    def _able(self):
+        return [w for w in list(self.watch.values()) if w.able and not w.conn.closed]
+
+    def _line(self):
+        """Tell everyone who comes after us, strongest first."""
+        cap = {d.uid: d.cap for d in self.known.values()}
+        ws = sorted(self._able(), key=lambda w: (-cap.get(w.uid, 0), w.uid))
+        order = [dict(uid=w.uid, name=w.name, addr=w.addr) for w in ws]
+        me = dict(uid=self.uid, name=self.door.name, addr=(net.my_ip(), self.port))
+        for x in list(self.known.values()) + list(self.watch.values()):
+            mine = order
+            if x.uid == self.uid and self.original and self.door.trusted:   # our own helper cannot work these out
+                mine = [dict(c, key=self.door.key_for(c["uid"]).hex()) for c in order if self.door.trusted.key(c["uid"])]
+            x.conn.send(dict(t="line", order=mine, term=self.term, leader=me))
+        protect = bool(order)
+        if protect != getattr(self, "covered", False):
+            self.covered = protect
+            self.redo = True                  # our own layers now need copies too, or no longer
+
+    def _replicate(self):
+        """Send each follower whatever changed since last time."""
+        if not self.current:
+            return
+        for w in list(self.watch.values()):
+            full = w.sent is None or w.sent[0] != self.version
+            if full:
+                w.T, w.C = [], []
+            now = (self.version, self.gen, dict(self.turn), self.term)
+            i, j = _same(w.T, self.T), _same(w.C, self.ctag)
+            if not full and now == w.sent and i == len(w.T) == len(self.T) and j == len(w.C) == len(self.ctag):
+                continue
+            m = dict(t="state", term=self.term, gen=self.gen, turn=self.turn, leader=self.uid,
+                     i=i, toks=self.T[i:], j=j, tags=self.ctag[j:])
+            if full:
+                m.update(epoch=self.epoch, mid=self.mid, model=self.model, ctx=self.ctx, nid=self.nid,
+                         layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms,
+                                      keep_log=d.keep_log, addr=d.addr) for d in self.devs])
+            w.conn.send(m)
+            w.T, w.C, w.sent = self.T[:], self.ctag[:], now
+
+    def resume(self, rep, gone=None):
+        """Take over from a copy of the previous leader's state. gone: its uid, if
+        it is lost with everything it held."""
+        t0 = time.monotonic()
+        self.model, self.ctx, self.mid, self.epoch, self.gen = (rep[k] for k in ("model", "ctx", "mid", "epoch", "gen"))
+        self.T, self.ctag, self.turn = list(rep["T"]), list(rep["C"]), rep["turn"]
+        entry, self.target = fetch.CATALOG[self.model], fetch.folder(self.model)
+        self.nid, self.eos = rep["nid"] + 100, entry["end"]
+        self.expect = {x["uid"]: x for x in rep["layout"]}
+        room = spare(self.model, self.ctx, sum(x["hi"] - x["lo"] for x in rep["layout"] if x["uid"] == self.uid))
+        self.current = self._describe()
+        self.open()                           # the others arrive while we load
+        self.ends = Ends(self.target)
+        self.drafter = Drafter(fetch.folder(entry["guesser"]), self.ctx)
+        want = {x["id"] for x in rep["layout"] if x["uid"] != gone}
+        while want - set(self.known) and time.monotonic() - t0 < 4:
+            time.sleep(0.01)
+        self.expect, devs, same = {}, [], True
+        for x in rep["layout"]:
+            d = self.known.get(x["id"])
+            if d is None:
+                name = self.door.name if x["uid"] == self.uid else self.names.get(x["uid"], x["name"])
+                d = Dev(x["id"], _Gone(), name, 0, {}, x["uid"])
+                d.lo, d.hi, d.cap, d.ms, d.gone = x["lo"], x["hi"], x["cap"], x["ms"], True
+            else:
+                k = d.kept
+                same = same and (k["epoch"], k["lo"], k["hi"]) == (self.epoch, d.lo, d.hi)
+                self.gen, self.top = max(self.gen, k["gen"]), max(getattr(self, "top", 0), k["epoch"])
+            devs.append(d)
+        self.loaded = time.monotonic() - t0
+        for d in devs:                        # leading takes memory that layers could have had
+            if self.is_local(d) and not d.gone:
+                held = d.hi - d.lo
+                d.cap = min(d.cap, held + max(0, int(room // fetch.layer_ram(entry, self.ctx))))
+        self._share_peers()
+        if same:
+            self.devs = devs
+            self.recover("raid")
+        else:                                 # the old leader was lost while it was reorganising
+            self.epoch = max(self.epoch, getattr(self, "top", 0)) + 1
+            self.spares = [d for d in devs if not d.gone]
+            try:
+                self._rebuild()
+            except Dead:
+                self.recover()
+
+    def step_down(self, to):
+        """Hand everything to another device, keeping layers and memory in place."""
+        self._replicate()
+        self.stop = True
+        for x in list(self.known.values()) + list(self.watch.values()):
+            x.conn.send(dict(t="handover", to=to))
+        time.sleep(0.1)
+        self.door.head = None
+
+    def _describe(self):
+        return dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx, files=fetch.manifest(self.model),
+                    guesser=fetch.CATALOG[self.model]["guesser"],
+                    gfiles=fetch.manifest(fetch.CATALOG[self.model]["guesser"]))
 
     # ---- choosing a model
     def use(self, model):
@@ -143,7 +291,7 @@ class Head:
         with self.lock:
             self.current = None               # newcomers wait until we are set
         self.devs, self.spares, self.joining, self.suspect = [], [], None, None
-        self.T, self.ctag = [], []
+        self.T, self.ctag, self.turn = [], [], dict(state="new")
         self.flight.clear()
         self.epoch += 1
         self.ends = self.drafter = None       # free the old one first
@@ -155,47 +303,106 @@ class Head:
             self.mid += 1
             while not self.arrivals.empty():
                 self.arrivals.get()
-            self.current = dict(t="model", mid=self.mid, model=model, ctx=self.ctx, files=fetch.manifest(model))
+            self.current = self._describe()
             for d in self.known.values():
                 self._offer(d)
+            for w in self.watch.values():
+                w.able, w.sent = False, None
+                w.conn.send(self.current)
+        self._line()
 
     def _offer(self, d):
         d.lo = d.hi = d.cap = 0
         d.failed, d.progress = None, None
-        d.conn.send(self.current)
+        d.conn.send(dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx,
+                         files=fetch.layers_only(self.current["files"])))
 
     def remove(self, name):
         """Forget a device and disconnect it now. Returns whether it was known."""
-        ids = self.trusted.remove(name)
-        for d in list(self.known.values()):
-            if d.conn.id in ids:
+        ids = self.door.trusted.remove(name)
+        for d in list(self.known.values()) + list(self.watch.values()):
+            if d.uid in ids:
                 d.conn.send(dict(t="bye", final=True, why="The main device removed this device."))
                 threading.Timer(0.3, d.conn.close).start()
+        if ids:
+            self.new_table()
         return bool(ids)
+
+    def new_table(self):
+        """After pairing or removing: followers must recognise the same devices."""
+        for w in list(self.watch.values()):
+            if self.door.trusted.key(w.uid):
+                w.conn.send(dict(t="table", table=self.door.table_for(w.uid)))
+        self._line()
 
     # ---- network threads
     def _hello(self, conn, msg):
-        name = self.local[0] if self.local and conn.id == self.local[1] else self.trusted.names().get(conn.id)
-        if name is None:
+        who = self.door.who(conn.id)
+        if who is None:
             return conn.close()               # removed a moment ago
+        uid, name = who
+        if msg["role"] == "standby":
+            w = conn.watch = Watch(conn, uid, name, msg["port"])
+            with self.lock:
+                old = self.watch.get(uid)
+                self.watch[uid] = w
+            if old:
+                old.conn.close()
+            conn.send(dict(t="welcome", id=0, term=self.term))
+            if self.original and self.door.trusted and self.door.trusted.key(uid):
+                conn.send(dict(t="table", table=self.door.table_for(uid)))
+            self._line()
+            with self.lock:
+                if self.current:
+                    conn.send(self.current)
+            return
         info = dict(ram=float(msg["ram"]), disk=float(msg["disk"]), rate=float(msg["rate"]),
                     run=str(msg["run"]), stored=dict(msg["stored"]))
         with self.lock:
-            for old in [d for d in self.known.values() if d.conn.id == conn.id and not d.gone]:
+            for old in [d for d in self.known.values() if d.uid == uid and not d.gone]:
                 if old.info["run"] != info["run"] and time.monotonic() - old.seen < 1:
                     conn.send(dict(t="bye", final=True, why="This device is already connected from another window."))
                     return
                 old.gone = True               # it lost the connection before we noticed
                 old.conn.close()
-            self.nid += 1
-            d = conn.dev = Dev(self.nid, conn, name, msg["port"], info)
-            self.known[d.id] = d
-            conn.send(dict(t="welcome", id=d.id))
-            if self.current:
-                self._offer(d)
+            x, kept = self.expect.pop(uid, None), msg.get("resume")
+            if x and kept and kept["mid"] == self.mid:      # it followed us here, layers and memory included
+                d = conn.dev = Dev(x["id"], conn, name, msg["port"], info, uid)
+                d.lo, d.hi, d.cap, d.ms, d.keep_log, d.kept = x["lo"], x["hi"], x["cap"], x["ms"], x["keep_log"], kept
+                conn.send(dict(t="welcome", id=d.id, term=self.term))
+                self.known[d.id] = d
+            else:
+                self.nid += 1
+                d = conn.dev = Dev(self.nid, conn, name, msg["port"], info, uid)
+                self.known[d.id] = d
+                conn.send(dict(t="welcome", id=d.id, term=self.term))
+                if self.current:
+                    self._offer(d)
+        self._line()
+
+    def _from_watch(self, w, msg):
+        t = msg["t"]
+        w.seen = time.monotonic()
+        if t == "want":
+            c = self.current
+            sets = {c["model"]: c["files"], c["guesser"]: c["gfiles"]} if c else {}
+            if c and msg["mid"] == c["mid"] and msg["file"] in sets.get(msg["model"], ()) and 0 < msg["n"] <= 4 << 20:
+                with open(os.path.join(fetch.folder(msg["model"]), msg["file"]), "rb") as f:
+                    f.seek(msg["off"])
+                    w.conn.send(dict(t="file", mid=c["mid"]), f.read(msg["n"]))
+        elif t == "able" and msg["mid"] == self.mid:
+            w.able = bool(msg["ok"])
+            self._line()
+        elif t == "lead":
+            if w.able and self.devs:
+                self.moved = dict(uid=w.uid, name=w.name, addr=w.addr, asked=True)
+            else:
+                w.conn.send(dict(t="note", text="Not ready yet: this device is still getting its copy."))
 
     def _on_msg(self, conn, msg, buf):
         t, d = msg["t"], getattr(conn, "dev", None)
+        if getattr(conn, "watch", None):
+            return self._from_watch(conn.watch, msg)
         if d is None:
             if t == "hello":
                 self._hello(conn, msg)
@@ -237,20 +444,30 @@ class Head:
                 self.suspect = self.suspect or time.monotonic()
 
     def _on_close(self, conn):
-        d = getattr(conn, "dev", None)
+        d, w = getattr(conn, "dev", None), getattr(conn, "watch", None)
         if d:
             d.gone = True
+        if w and self.watch.get(w.uid) is w and not self.stop:
+            del self.watch[w.uid]
+            self._line()
 
     def _heartbeat(self):
         beat = time.monotonic()
         while not self.stop:
             if time.monotonic() - beat > 1.5:     # we were the one asleep, not them
+                self.slept = self.slept or bool(self.watch)
+                for w in list(self.watch.values()):
+                    w.seen = time.monotonic()
                 for d in list(self.known.values()):
                     d.seen = time.monotonic()
             beat = time.monotonic()
             for d in list(self.known.values()):
                 if not d.gone:
                     d.conn.send(dict(t="ping"))
+            for w in list(self.watch.values()):
+                w.conn.send(dict(t="ping"))
+                if time.monotonic() - w.seen > 5:
+                    w.conn.close()
             time.sleep(0.2)
 
     def limit(self, d):
@@ -265,6 +482,8 @@ class Head:
 
     def _check(self):
         """Raise if the pipeline can no longer be trusted."""
+        if self.moved:
+            raise Moved(self.moved)
         if self._dead():
             raise Dead
         # A device-to-device link broke. Usually that is a death we are about to
@@ -287,6 +506,9 @@ class Head:
 
     # ---- topology
     def _main(self):
+        """The device whose loss would end everything, if nobody could replace us."""
+        if self._able():
+            return None
         return next((d.id for d in self.known.values() if self.is_local(d)), None)
 
     def _pair_key(self, a, b):
@@ -312,12 +534,10 @@ class Head:
     def _protect(self):
         """Stream each device's KV to exactly the devices that would adopt it."""
         self.exposed = []                     # whose loss means rereading the conversation
-        if not self.mirror_on:
-            return
-        for i, d in enumerate(self.devs):
+        for i, d in enumerate(self.devs if self.mirror_on else ()):
             tg, hs = [], heirs(self.devs, i)
-            if self.is_local(d) or not fits(hs):
-                if not self.is_local(d):
+            if d.id == self._main() or not fits(hs):
+                if d.id != self._main():
                     self.exposed.append(d)
                 d.conn.send(dict(t="mirror_out", targets=[], n=0))
                 continue
@@ -327,6 +547,9 @@ class Head:
                 self._wait(k, [h.id])
                 tg.append(dict(key=k, lo=lo, hi=hi, to=h.id, addr=h.addr))
             d.conn.send(dict(t="mirror_out", targets=tg, n=max(len(self.T) - 1, 0)))
+        self.redo = False
+        self.version += 1                     # followers need the new layout
+        self._replicate()
 
     def _cancel(self):
         self.gen += 1
@@ -364,6 +587,8 @@ class Head:
                 if not told:
                     self.say("Not enough memory left. Waiting for a device to come back...")
                     told = True
+                if self.moved:
+                    raise Moved(self.moved)
                 self.on_wait()
                 time.sleep(0.1)
         self.devs = [d for d, _, _ in p]
@@ -519,6 +744,10 @@ class Head:
     def _join_step(self):
         """Called between chunks; returns quickly unless the switch is due."""
         self._collect()
+        if self.moved:
+            raise Moved(self.moved)
+        if self.redo and self.joining is None:
+            self._protect()
         if self.joining is None:
             for d in self.spares:
                 if d.cap and not getattr(d, "resting", None) == self.epoch:
@@ -615,6 +844,7 @@ class Head:
         try:
             self._check()
             self._collect()
+            self._replicate()
             if self.spares and len(self.T) < 2 and self.joining is None and getattr(self, "tried", None) != self.epoch:
                 t0, new = time.monotonic(), list(self.spares)      # nothing to lose yet: split afresh
                 self._rebuild()
@@ -674,6 +904,7 @@ class Head:
                 break
             same += 1
         self.T, self.ctag = list(prompt), self.ctag[:same]
+        self._replicate()
         self.stamps, self.stats, self.reused = [], dict(chunks=0, misses=0, guessed=0, accepted=0), same
         self.events = []
         t0 = time.monotonic()
@@ -729,6 +960,7 @@ class Head:
                             miss = True
                         if len(self.T) >= goal or y == eos or miss:
                             break
+                    self._replicate()
                     if emit:
                         emit(fresh)
                     if len(self.T) >= goal or fresh[-1] == eos:
@@ -751,10 +983,11 @@ class Head:
                 for i, h in a["h"].items()}
 
     def close(self):
+        """End the session for everyone."""
         self.stop = True
-        for d in list(self.known.values()):
-            d.conn.send(dict(t="bye", why="The main device ended the session."))
+        for x in list(self.known.values()) + list(self.watch.values()):
+            x.conn.send(dict(t="bye", why="The session was ended."))
         time.sleep(0.2)
-        self.lis.close()
-        for d in list(self.known.values()):
-            d.conn.close()
+        self.door.head = None
+        for x in list(self.known.values()) + list(self.watch.values()):
+            x.conn.close()

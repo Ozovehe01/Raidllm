@@ -9,12 +9,13 @@ Protection has two parts, like a database:
   * KV mirror      - a neighbour's KV, streamed here in the background and kept
                      on disk, for exactly the layers this device would adopt
 """
-import hashlib, os, queue, re, secrets, shutil, sys, tempfile, threading, time
+import hashlib, os, queue, secrets, shutil, tempfile, threading, time
 import psutil, torch
 from . import fetch, net
+from .succession import Watchdog, knock, seek
 from .model import Config, Slice, Weights, best_dtype, is_q4, layer_file, valid_prefix, DT
 
-RUN = secrets.token_hex(8)   # tells a reconnect apart from a second copy
+RUN = os.environ.get("RAIDLLM_RUN") or secrets.token_hex(8)   # tells a reconnect apart from a second copy
 BITE = 256 << 10            # mirror frames stay small so they never block a token
 
 
@@ -39,21 +40,21 @@ class Mirror:
 
 
 class Relay:
-    """Same send() as a connection, but goes through the head."""
+    """Same send() as a connection, but goes through whoever leads."""
 
-    def __init__(self, head, pid):
-        self.head, self.pid = head, pid
+    def __init__(self, session, pid):
+        self.ses, self.pid = session, pid
 
     @property
     def backlog(self):
-        return self.head.backlog
+        return self.ses.head.backlog
 
     @property
     def sent(self):
         return 0
 
     def send(self, msg, payload=None):
-        self.head.send(dict(t="relay", to=self.pid, m=msg), payload)
+        self.ses.head.send(dict(t="relay", to=self.pid, m=msg), payload)
 
     def close(self):
         pass
@@ -83,26 +84,48 @@ def free_ram():
 
 
 class Session:
-    """Everything between connecting to a cluster and losing it."""
+    """This device's part of the model. Outlives the leader it started with."""
 
-    def __init__(self, addr, id, key, say=print):
-        self.say = say
+    def __init__(self, me, say=print):
+        self.me, self.say, self.head, self.to, self.silent = me, say, None, None, False
+        self.dog = Watchdog(self._silence)
         self.inbox, self.done = queue.Queue(), threading.Event()
         self.epoch, self.gen, self.next, self.m, self.mid = -1, 0, None, None, 0
         self.targets, self.mirrors, self.peers, self.keys, self.pid = [], {}, {}, {}, None
         self.busy, self.out, self.final = 0.0, None, None
         os.makedirs(os.path.join(fetch.HOME, "tmp"), exist_ok=True)
         self.tmp = tempfile.mkdtemp(dir=os.path.join(fetch.HOME, "tmp"))
-        self.lis = net.Listener(lambda i: self.keys.get(i), self.on_msg)
-        try:
-            self.head = net.dial(addr, id, key, self.on_msg, lambda c: self.stop()).start()
-        except BaseException:
-            self.lis.close()
-            shutil.rmtree(self.tmp, ignore_errors=True)
-            raise
-        self.head.send(dict(t="hello", port=self.lis.port, ram=free_ram(), threads=torch.get_num_threads(),
+        self.lis = net.Listener(lambda i: self.keys.get(i), self.on_peer)
+
+    def hello(self):
+        keep = dict(mid=self.mid, epoch=self.epoch, gen=self.gen, lo=self.m.lo, hi=self.m.hi) \
+            if self.m is not None and self.epoch >= 0 else None
+        return (dict(t="hello", role="worker", resume=keep, port=self.lis.port, ram=free_ram(), threads=torch.get_num_threads(),
                             disk=shutil.disk_usage(fetch.HOME).free, rate=speed(), run=RUN,
                             stored=stored()))
+
+    def connect(self, cand):
+        return knock(self.me, cand, self.hello(), self.on_msg, self._closed, 3) not in (None, "notyet")
+
+    def _silence(self):
+        self.silent = True
+        if self.head:
+            self.head.close()
+
+    def _closed(self, conn):
+        if conn is self.head and not self.done.is_set():
+            self.inbox.put((dict(t="lost"), None))
+
+    def do_lost(self, msg, buf):
+        """The leader is gone: take our layers and memory to the next one."""
+        self.dog.rest()
+        time.sleep(0.02)
+        if self.done.is_set() or orphaned():
+            return self.stop()
+        c = seek(self.me, self.hello, self.on_msg, self._closed, self.silent, self.to, stop=self.done.is_set)
+        self.silent, self.to = False, None
+        if not c:
+            self.stop()
 
     def stop(self):
         self.done.set()
@@ -111,7 +134,9 @@ class Session:
     def close(self):
         self.stop()
         self.lis.close()
-        self.head.close()
+        self.dog.rest()
+        if self.head:
+            self.head.close()
         for c in self.peers.values():
             if c:
                 c.close()
@@ -123,10 +148,22 @@ class Session:
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # ---- network threads: only what must not wait for compute
+    def on_peer(self, conn, msg, buf):
+        """Other devices may only pass work along, never give orders."""
+        if msg["t"] in ("fwd", "replay", "mirror"):
+            self.on_msg(conn, msg, buf)
+
     def on_msg(self, conn, msg, buf):
         t = msg["t"]
+        if conn is self.head or t == "welcome":
+            self.dog.hear()
         if t == "ping":                       # answered even while computing:
-            self.head.send(dict(t="pong"))    # busy is not the same as dead
+            conn.send(dict(t="pong"))         # busy is not the same as dead
+        elif t == "line":
+            self.me.learn(msg)
+        elif t == "handover":
+            self.to = msg["to"]
+            conn.close()
         elif t == "cancel":
             self.gen = max(self.gen, msg["gen"])
         elif t == "mirror":
@@ -136,8 +173,8 @@ class Session:
                 self.head.send(dict(t="prog", key=msg["key"], upto=msg["p"] + msg["n"]))
         elif conn is self.head and t == "peers":
             self._peers({int(k): v for k, v in msg["peers"].items()})
-        elif conn is self.head and t == "welcome":
-            self.pid = msg["id"]
+        elif t == "welcome":
+            self.head, self.pid = conn, msg["id"]
         elif conn is self.head and t == "bye":
             if msg.get("final"):
                 self.final = msg["why"]
@@ -160,7 +197,15 @@ class Session:
                 threading.Thread(target=self._meet, args=(p, v["addr"]), daemon=True).start()
 
     def _dial(self, pid, addr, on_close=None):
-        return net.dial(addr, peer_id(self.pid), self.keys[peer_id(pid)], self.on_msg, on_close, 2.0).start()
+        return net.dial(addr, peer_id(self.pid), self.keys[peer_id(pid)], self.on_peer, on_close, 2.0).start()
+
+    def _bulk(self, pid, addr):
+        for _ in range(4):                    # the other side may be about to learn a new key
+            try:
+                return self._dial(pid, addr)
+            except net.BadKey:
+                time.sleep(0.1)
+        return self._dial(pid, addr)
 
     def _meet(self, pid, addr):
         """Try a direct connection; the relay covers us if it never works."""
@@ -182,7 +227,7 @@ class Session:
         if pid == 0:
             return self.head
         c = self.peers.get(pid)
-        return c if c and not c.closed else Relay(self.head, pid)
+        return c if c and not c.closed else Relay(self, pid)
 
     # ---- receiving a model, piece by piece, from the head
     def do_model(self, msg, buf):
@@ -192,9 +237,7 @@ class Session:
         if self.out:
             self.out.close()
         self.targets, self.mirrors, self.m, self.epoch, self.out = [], {}, None, -1, None
-        ok = re.fullmatch(r"[a-z0-9][a-z0-9.-]*", self.model) and all(
-            re.fullmatch(r"config\.json|layer-\d{3}\.safetensors", f) for f in msg["files"])
-        if not ok:
+        if not fetch.safe(self.model, msg["files"]):
             raise ValueError("unexpected file names")
         self.path, self.files = fetch.folder(self.model), msg["files"]
         os.makedirs(self.path, exist_ok=True)
@@ -217,7 +260,7 @@ class Session:
     def _ask(self):
         nxt = next(self.plan, None)
         if nxt:
-            self.head.send(dict(t="want", mid=self.mid, file=nxt[0], off=nxt[1], n=nxt[2],
+            self.head.send(dict(t="want", mid=self.mid, model=self.model, file=nxt[0], off=nxt[1], n=nxt[2],
                                 got=self.got, need=self.need))
 
     def do_file(self, msg, buf):
@@ -229,8 +272,9 @@ class Session:
         self.out.write(buf)
         self.hash.update(buf)
         self.got += len(buf)
-        if sys.stdout.isatty():
-            fetch.bar("Receiving the model", self.got, self.need, self.t0)
+        if self.got * 10 // self.need > (self.got - len(buf)) * 10 // self.need:
+            mb = self.got / 1e6 / max(time.time() - self.t0, 0.01)
+            self.say(f"Receiving the model: {100 * self.got // self.need}% of {self.need / 1e9:.1f} GB, {mb:.0f} MB/s")
         if msg["off"] + len(buf) >= self.files[f][0]:
             self.out.close()
             self.out = None
@@ -245,7 +289,7 @@ class Session:
             self._ask()
 
     def do_bench(self, msg, buf):
-        self.say("\nMeasuring this device...")
+        self.say("Measuring this device...")
         dt, sec = best_dtype(self.path)
         cfg = Config(self.path)
         size = os.path.getsize(layer_file(self.path, 0)) * (2 if dt != DT and not is_q4(self.path) else 1)
@@ -267,7 +311,7 @@ class Session:
                 continue
             if msg is None:
                 break
-            if self.m is None and msg["t"] not in ("model", "file"):
+            if self.m is None and msg["t"] not in ("model", "file", "lost"):
                 continue                      # left over from the previous model
             getattr(self, "do_" + msg["t"])(msg, buf)
 
@@ -325,19 +369,22 @@ class Session:
         self.ack(msg["key"])
         self._warm(msg["lo"], msg["hi"])
 
+    def _unmirror(self):
+        for t in self.targets:
+            t["link"].close()
+        self.targets = []
+
     def do_mirror_out(self, msg, buf):
         """Start (or replace) the streams that leave this device."""
         if not msg.get("add"):
-            for t in self.targets:
-                t["link"].close()
-            self.targets = []
+            self._unmirror()
         for t in msg["targets"]:
             link = self._route(t["to"])
             if not isinstance(link, Relay):   # its own connection, so bulk data
                 try:                          # never queues in front of tokens
-                    link = self._dial(t["to"], t["addr"])
+                    link = self._bulk(t["to"], t["addr"])
                 except (OSError, KeyError, net.BadKey):
-                    link = Relay(self.head, t["to"])
+                    link = Relay(self, t["to"])
             self.targets.append(dict(key=t["key"], lo=t["lo"], hi=t["hi"], upto=0, want=msg["n"], link=link))
 
     def do_preload(self, msg, buf):
@@ -376,6 +423,7 @@ class Session:
 
     def do_config(self, msg, buf):
         """Enter a new epoch with a new range and neighbour."""
+        self._unmirror()                      # may cover layers we are about to drop
         old, new = set(self.m.w) | set(self.m.kv), set(range(msg["lo"], msg["hi"]))
         self.m.drop(old - new)
         self.m.load(sorted(new))
@@ -421,34 +469,43 @@ def speed():
     return _speed
 
 
-def serve(find, id, key, main, once=False, say=print):
+PARENT = os.getppid()
+
+
+def orphaned():
+    """The program that started this helper has gone, so the whole device counts
+    as gone."""
+    return os.getppid() != PARENT if os.name == "posix" else not psutil.pid_exists(PARENT)
+
+
+def serve(me, find, say=print):
     """Stay in the cluster; after sleep or a dropped network, connect again.
-    find() returns the main device's address and whether it is surely the right
-    one, or None."""
-    told, was = False, False
+    find() returns whoever leads now, or None."""
+    told = False
     speed()
+
+    def watch():
+        while not orphaned():
+            time.sleep(1)
+        os._exit(0)
+    threading.Thread(target=watch, daemon=True).start()
     while True:
-        s = None
+        s = Session(me, say)
         try:
-            addr, sure = find() or (None, False)
-            if addr:
-                s = Session(addr, id, key, say)
-                say(f"Connected to {main} again." if was else f"Connected to {main}.")
-                told, was = False, True
+            cand = find()
+            if cand and s.connect(cand):
+                say(f"Connected to {cand['name']}.")
+                told = False
                 s.run()
                 if s.final:
-                    raise SystemExit(s.final)
+                    return
         except net.BadKey:
-            if sure:                          # otherwise the address now belongs to someone else
-                raise SystemExit(f"{main} no longer recognises this device. To pair again, run: raidllm join --pair")
+            pass                              # the console explains this to the person
         except OSError:
             pass
         finally:
-            if s:
-                s.close()
-        if once:
-            return
+            s.close()
         if not told:
-            say(f"Waiting for {main}... (press Ctrl+C to stop)")
+            say("Waiting for the main device... (Ctrl+C stops)")
             told = True
-        time.sleep(2)
+        time.sleep(1)

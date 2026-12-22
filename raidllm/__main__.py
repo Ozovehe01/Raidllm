@@ -3,7 +3,7 @@
   raidllm start      on the main device, the one you will type on
   raidllm join       on every other device
 """
-import argparse, os, platform, queue, secrets, socket, subprocess, sys, threading, time
+import argparse, json, os, platform, queue, secrets, socket, subprocess, sys, threading, time
 
 PORT = 7420
 FIND = int(os.environ.get("RAIDLLM_FIND_PORT", PORT + 1))
@@ -26,12 +26,13 @@ def main():
     j.add_argument("--pair", action="store_true", help="pair again, or with a different main device")
     j.add_argument("--name", default=(platform.node() or socket.gethostname()).split(".")[0])
     j.add_argument("--threads", type=int, default=0)
-    j.add_argument("--local", action="store_true", help=argparse.SUPPRESS)
     sp.add_parser("forget", help="make this device forget every main device it paired with")
+    k = sp.add_parser("helper")               # started by the two above
+    k.add_argument("--threads", type=int, default=0)
     o = a.parse_args()
     sys.stdout.reconfigure(errors="replace")   # some Windows consoles lack characters
     try:
-        dict(join=join, start=start, forget=forget)[o.cmd](o)
+        dict(join=join, start=start, forget=forget, helper=helper)[o.cmd](o)
     except KeyboardInterrupt:
         print("\nStopped.")
 
@@ -68,7 +69,10 @@ def first_time(o):
     addr = parse(o.address) if o.address else None
     while not addr:
         say("Looking for your main device...")
-        found = pair.look(FIND, 3)
+        for _ in range(5):                    # it may still be starting
+            found = [f for f in pair.look(FIND, 2) if f["uid"] == f["cluster"]]     # stand-ins cannot pair
+            if found:
+                break
         if len(found) == 1:
             say(f"Found: {found[0]['name']}")
             addr = found[0]["addr"]
@@ -99,34 +103,165 @@ def first_time(o):
         code = None
 
 
-def join(o):
-    say("Starting...")
-    import torch
+def finder(me, first=None):
     from . import pair
+    tries = [first] if first else []
+
+    def find():
+        if tries:
+            return tries.pop()
+        return next((f for f in pair.look(FIND, 1.5, me.cluster) if me.trusts(f["uid"])), None) or me.main
+    return find
+
+
+def helper(o):
+    """The part that computes. Every device runs one, next to the part you see."""
+    import torch
+    from .succession import Me
     from .worker import serve
     torch.set_num_threads(o.threads or cores())
-    if o.local:                               # the main device's own helper
-        id, key, port = os.environ["RAIDLLM_LOCAL"].split(":")
-        return serve(lambda: (("127.0.0.1", int(port)), True), id, bytes.fromhex(key), "the main device", once=True)
+    d = json.loads(os.environ["RAIDLLM_SELF"])
+    me = Me.load(d["me"])
+    serve(me, finder(me, d["first"]), say=say)
+
+
+class Node:
+    """What a device keeps whether it leads or follows."""
+
+    def __init__(self, o, name, me, threads, trusted=None, local=None, pairing=None, port=0):
+        import torch
+        from . import q4
+        from .succession import Door, Standby
+        mine = max(1, cores() // 2)
+        torch.set_num_threads(mine)
+        q4.warmup(mine)
+        self.o, self.name, self.me, self.run = o, name, me, secrets.token_hex(8)
+        self.ui, self.leading, self.child, self.threads = Console(), False, None, threads
+        self.closing, self.crashes = False, 0
+        self.door = Door(me.uid, name, me.cluster, port, trusted, local, pairing,
+                         on_bad=lambda ip: self.ui.notes.put(f"Refused a device at {ip} that is not paired."))
+        self.standby = Standby(me, self.door, self.run, say=self.ui.notes.put)
+
+    def help(self, first):
+        """Start the part that computes."""
+        env = dict(os.environ, RAIDLLM_RUN=self.run, RAIDLLM_SELF=json.dumps(dict(me=self.me.dump(), first=first)))
+        self.child = subprocess.Popen([sys.executable, "-m", "raidllm", "helper", "--threads", str(self.threads)],
+                                      env=env, stdout=subprocess.PIPE, text=True, errors="replace", stdin=subprocess.DEVNULL)
+
+        child, born = self.child, time.monotonic()
+
+        def relay():
+            for line in child.stdout:
+                if not self.leading:
+                    self.ui.notes.put(line.strip())
+            if child.wait() == 0 or self.closing:
+                return
+            self.crashes = self.crashes + 1 if time.monotonic() - born < 30 else 1
+            if self.crashes > 3:
+                return self.ui.notes.put("The part that computes keeps failing here. This computer no longer helps.")
+            self.ui.notes.put("The part that computes stopped unexpectedly. Starting it again...")
+            time.sleep(1)
+            if not self.closing:
+                self.help(None)
+        threading.Thread(target=relay, daemon=True).start()
+
+    def close(self):
+        self.closing = True
+        if self.child:
+            self.child.terminate()
+        self.door.close()
+
+
+def join(o):
+    say("Starting...")
+    from . import net, pair
+    from .succession import Me
     known = pair.load("known.json", {})
     if o.pair or not known:
         r = first_time(o)
         known = {r["cluster"]: r}
-
-    # several main devices may be known: take whichever is on now
     here = None
-    if len(known) > 1:
+    if len(known) > 1:                        # take whichever is on now
         here = next((known[f["cluster"]] for f in pair.look(FIND) if f["cluster"] in known), None)
     r = here or list(known.values())[-1]
+    main = dict(uid=r["cluster"], name=r["main"], addr=r["addr"])
+    me = Me(r["id"], r["id"], bytes.fromhex(r["key"]), r["cluster"], order=r.get("order", []), main=main)
+    node = Node(o, r["name"], me, o.threads or cores())
+    find, saved = finder(me), [r.get("order", [])]
 
-    def find():
-        f = next((f for f in pair.look(FIND, 1.5, r["cluster"]) if f["cluster"] == r["cluster"]), None)
-        if f and f["addr"] != r["addr"]:
-            r["addr"] = f["addr"]             # it moved
-            if not r["once"]:
-                pair.remember(r)
-        return (f or r)["addr"], bool(f)
-    serve(find, r["id"], bytes.fromhex(r["key"]), r["main"], say=say)
+    def remember():
+        """Who may stand in, and where the main device is, for next time."""
+        lead = me.main if me.main["uid"] == me.cluster else None
+        if r["once"] or (me.order == saved[0] and (not lead or lead["addr"] == r["addr"])):
+            return
+        r["order"] = saved[0] = me.order
+        if lead:
+            r["addr"] = lead["addr"]
+        pair.remember(r)
+    try:
+        node.help(None)
+        role = follow(node, find, remember)
+        while role:
+            role = lead_on(node, role, find, remember)
+    except net.BadKey:
+        raise SystemExit(f"{r['main']} no longer recognises this device. To pair again, run: raidllm join --pair")
+    finally:
+        node.close()
+
+
+def follow(node, find, remember, to=None):
+    """Help whoever leads. Returns what is needed to take over, or None to stop."""
+    ui, sb, node.leading = node.ui, node.standby, False
+    sb.able, sb.rep, sb.end, sb.left = False, None, None, False
+    told, connected, cand = False, False, to
+    while True:
+        if not connected:
+            cand = cand or find()
+            if not sb.follow(cand):
+                if not told:
+                    say(f"Waiting for {cand['name']}... (Ctrl+C stops)")
+                told, cand = True, None
+                if ui.poll() == "/quit":
+                    return None
+                time.sleep(1)
+                continue
+            say(f"Following {cand['name']}.")
+        told, able = False, False
+        while not sb.left:
+            line = ui.poll()
+            remember()
+            if able and not sb.able:
+                able = False
+                say("This computer can no longer take over: too little free memory.")
+            if sb.able and sb.rep and not able:
+                able = True
+                say(f"This computer can now take over if {cand['name']} leaves. Type /here to chat from here.")
+            word = (line or "").strip()
+            if word == "/quit" or line is None and ui.eof and sys.stdin and sys.stdin.isatty():
+                return None
+            if word == "/here":
+                sb.conn.send(dict(t="lead"))
+            elif word == "/devices" and sb.rep:
+                for x in sb.rep["layout"]:
+                    say(f"  {x['name']}: layers {x['lo'] + 1}-{x['hi']}")
+            elif word:
+                say(f"The chat is on {cand['name']}. Commands here: /here  /devices  /quit")
+            time.sleep(0.02)
+        if sb.end:
+            say(sb.end["why"])
+            if sb.end.get("final"):
+                return None
+            sb.end, sb.left, cand, connected = None, False, None, False
+            time.sleep(1)
+            continue
+        asked, t0, rep = sb.to, sb.dog.last if sb.silent else time.monotonic(), sb.rep
+        r = sb.next()
+        if r == "me":
+            return dict(rep=rep, gone=None if asked else rep["leader"], was=cand["name"], t0=t0)
+        connected = r == "followed"
+        cand = sb.conn.cand if connected else None
+        if connected:
+            say(f"{cand['name']} is the main computer now.")
 
 
 # ---------------------------------------------------------------- the main device
@@ -202,32 +337,77 @@ class Console:
 
 def start(o):
     say("Starting...")
-    import torch
-    from tokenizers import Tokenizer
-    from . import choose, fetch, net, pair, q4
-    from .head import Head, NoRoom
-
+    from . import fetch, pair
+    from .head import Head
+    from .succession import Me
     os.makedirs(fetch.HOME, exist_ok=True)
-    helper = 1 if o.no_work else max(1, cores() // 2)
-    mine = max(1, cores() if o.no_work else cores() - helper)
-    torch.set_num_threads(mine)
-    q4.warmup(mine)
-    ui, me = Console(), None
     trusted = pair.Trusted()
-    name = pair.clean((platform.node() or socket.gethostname()).split(".")[0])
-    local = None if o.no_work else ("This device", secrets.token_hex(16), secrets.token_hex(32))
-    quiet = [True]
+    name, uid = pair.clean((platform.node() or socket.gethostname()).split(".")[0]), trusted.d["cluster"]
+    local = (secrets.token_hex(16), secrets.token_hex(32))
+    node = None
+    pairing = pair.Pairing(trusted, name, lambda n, ip: node.ui.approve(n, ip),
+                           lambda code: node and node.leading and node.ui.notes.put(f"The code is now {spaced(code)}"))
 
-    def on_code(code):
-        if not quiet[0]:
-            ui.notes.put(f"The code is now {spaced(code)}")
-    pairing = pair.Pairing(trusted, name, ui.approve, on_code)
-    quiet[0] = False
-    h = Head(trusted, local, o.port, o.context, timeout=o.timeout, say=ui.notes.put, pairing=pairing.handle)
+    def meet(s):
+        if node and node.door.head:           # only whoever leads can let someone in
+            pairing.handle(s)
+            node.door.head.new_table()
+    me = Me(uid, local[0], bytes.fromhex(local[1]), uid, main=dict(uid=uid, name=name, addr=["127.0.0.1", o.port]))
+    me.vault = trusted
+    threads = 1 if o.no_work else max(1, cores() // 2)
+    node = Node(o, name, me, threads, trusted, local, meet, o.port)
+    node.pairing = pairing
+    me.main["addr"] = ["127.0.0.1", node.door.port]
+    me.given = {i: node.door.key_for(i) for i in trusted.names()}
+    find = finder(me)
     try:
-        beacon = pair.announce(h.port, FIND, dict(name=name, cluster=trusted.d["cluster"]))
+        role, away = None, None
+        if trusted.names():                   # did someone keep things going while we were off?
+            away = next((f for f in pair.look(FIND, 1, uid) if f["uid"] != uid and trusted.key(f["uid"])), None)
+        if away:
+            say(f"{away['name']} has been looking after your session.")
+            me.order = [away]
+            if not o.no_work:
+                node.help(away)
+            role = follow(node, find, lambda: None, to=away)
+        else:
+            h = Head(node.door, o.context, timeout=o.timeout, say=node.ui.notes.put)
+            h.open()
+            if not o.no_work:
+                node.help(None)
+            role = lead(node, h)
+        while role:
+            role = lead_on(node, role, find, lambda: None) if "rep" in role else follow(node, find, lambda: None, **role)
+    finally:
+        node.close()
+
+
+def lead_on(node, role, find, remember):
+    """Become the main device, carrying on exactly where the last one was."""
+    from .head import Head
+    rep, ui = role["rep"], node.ui
+    say(f"\n{role['was']} disappeared. This computer is taking over..." if role["gone"] else
+        "\nThe chat is moving to this computer...")
+    h = Head(node.door, rep["ctx"], timeout=getattr(node.o, "timeout", 1.0), say=ui.notes.put,
+             original=node.door.trusted is not None, term=rep["term"] + 1)
+    h.names = {rep["leader"]: role["was"]}
+    out = lead(node, h, role)
+    return follow(node, find, remember, **out) if out and "to" in out else out
+
+
+def lead(node, h, role=None):
+    """The main device. Returns None to stop, or who to follow from now on."""
+    from tokenizers import Tokenizer
+    from . import choose, fetch, net, pair
+    from .head import Moved, NoRoom
+    o, ui, name, node.leading = node.o, node.ui, node.name, True
+    trusted = node.door.trusted
+    o.model, o.wait = getattr(o, "model", None), getattr(o, "wait", 0)
+    try:
+        beacon = pair.announce(h.port, FIND, h.beacon)
     except OSError:
         beacon = None
+    threading.Thread(target=rivals, args=(h, node.me), daemon=True).start()
 
     def event(e):
         if e["kind"] == "loss":
@@ -240,7 +420,8 @@ def start(o):
             ui.notes.put(f"Moved some work to {e['name']} for speed; paused {e['pause']:.2f}s.")
         else:
             ui.notes.put(f"A connection broke; rerouted in {e['recover']:.1f}s.")
-    h.on_event = event
+    if not role:
+        h.on_event = event                    # a takeover tells its own story first
 
     def on_wait():
         line = ui.poll("\n")
@@ -251,8 +432,10 @@ def start(o):
     h.on_wait = on_wait
 
     def invite():
+        if not trusted:
+            return say("New computers can be added again once the original main computer is back.")
         say("\nOn each other device, run:\n\n    raidllm join\n")
-        say(f"and enter this code:  {spaced(pairing.code)}")
+        say(f"and enter this code:  {spaced(node.pairing.code)}")
         say(f"(If it cannot find this device: raidllm join {net.my_ip()}:{h.port})")
         if not beacon:
             say("(Automatic finding is off: another program is using its port.)")
@@ -281,6 +464,8 @@ def start(o):
         word, _, rest = line.strip().partition(" ")
         if word == "/code":
             invite()
+        elif word == "/remove" and not trusted:
+            say("Only the original main computer can remove devices.")
         elif word == "/remove":
             say(f"{rest.strip()} removed." if h.remove(rest.strip()) else
                 f"No paired device has that name. Paired: {', '.join(trusted.names().values()) or 'none'}")
@@ -295,7 +480,7 @@ def start(o):
         roll_call()
         while True:
             devices = [(d.info, h.is_local(d)) for d in here()]
-            opts = choose.options(devices, o.context)
+            opts = choose.options(devices, h.ctx)
             best = choose.recommend(opts)
             say()
             say(choose.table(opts, best, devices))
@@ -374,6 +559,25 @@ def start(o):
                         return False
             time.sleep(0.05)
 
+    def tokenizer(model):
+        t = Tokenizer.from_file(os.path.join(fetch.folder(model), "tokenizer.json"))
+        return t.compile() if hasattr(t, "compile") else t
+
+    def carry_on():
+        """Show the conversation so far and finish the answer that was cut off."""
+        tok, rep = tokenizer(role["rep"]["model"]), role["rep"]
+        chat, turn = list(rep["T"]), rep["turn"]
+        h.resume(rep, role["gone"])
+        kept = ", after rereading the conversation" if not h.events else f", {h.events[-1]['from_mirror']} of {h.events[-1]['tokens']} tokens of memory kept"
+        h.on_event = event
+        say(f"Ready after {time.monotonic() - role['t0']:.1f}s{kept}.\n")
+        if turn["state"] == "new":
+            chat = []
+        recall(tok, chat, turn["state"] == "busy", fetch.CATALOG[h.model]["prefix"])
+        if turn["state"] == "busy":
+            chat = stream(h, ui, tok, chat[:turn["start"]], chat[turn["start"]:], turn["goal"])
+        return tok, chat
+
     def set_up():
         while True:
             model = pick()
@@ -382,27 +586,26 @@ def start(o):
                 h.use(model)
                 if ready_all():
                     show(h)
-                    t = Tokenizer.from_file(os.path.join(fetch.folder(model), "tokenizer.json"))
                     say("\nType a message. Commands: /model  /devices  /new  /code  /remove NAME  /quit")
-                    return t.compile() if hasattr(t, "compile") else t
+                    return tokenizer(model)
 
     try:
-        if local:
-            env = dict(os.environ, RAIDLLM_LOCAL=f"{local[1]}:{local[2]}:{h.port}")
-            me = subprocess.Popen([sys.executable, "-m", "raidllm", "join", "--local", "--threads", str(helper)],
-                                  env=env, stdout=subprocess.DEVNULL)
-        say(f"{name} is the main device.")
-        invite()
-        say("\nPress Enter when every device is listed.\n")
-        while True:
-            roll_call()
-            line = ui.poll()
-            if line is not None and not command(line) or o.wait and len(seen) >= o.wait:
-                break
-            if ui.eof and ui.lines.empty() and not o.wait:
-                return
-            time.sleep(0.05)
-        tok, chat = set_up(), []
+        if role:
+            tok, chat = carry_on()
+        else:
+            say(f"{name} is the main computer.")
+            invite()
+            say("\nPress Enter when every device is listed.\n")
+            while True:
+                roll_call()
+                line = ui.poll()
+                if line is not None and not command(line) or o.wait and len(seen) >= o.wait:
+                    break
+                if ui.eof and ui.lines.empty() and not o.wait:
+                    h.close()
+                    return None
+                time.sleep(0.05)
+            tok, chat = set_up(), []
         while True:
             print("\nyou> ", end="", flush=True)
             try:
@@ -412,7 +615,7 @@ def start(o):
                 if line.strip() == "/devices":
                     show(h)
                 elif line.strip() == "/new":
-                    chat = []
+                    chat, h.turn = [], dict(state="new")
                 elif line.strip() == "/model":
                     raise Switch
                 elif line.strip().startswith("/"):
@@ -421,14 +624,48 @@ def start(o):
                     chat = answer(h, ui, tok, chat, line)
             except Switch:
                 tok, chat = set_up(), []
+    except Moved as e:
+        to = {k: e.args[0][k] for k in ("uid", "name", "addr")}
+        say(f"\nThe chat has moved to {to['name']}. This computer keeps helping.")
+        h.step_down(to)
+        return dict(to=to)
     except EOFError:
-        pass
-    finally:
         h.close()
+    except BaseException:
+        h.close()
+        raise
+    finally:
+        h.stop = True
         if beacon:
             beacon.close()
-        if me:
-            me.terminate()
+    return None
+
+
+def rivals(h, me):
+    """After a split network heals there can be two leaders: the weaker one yields."""
+    from . import pair
+    from .succession import strength
+    while not h.stop:
+        time.sleep(2)
+        mine = h.beacon()
+        if h.stop or not h.current or h.moved or (mine["steady"] and mine["machines"] > 1):
+            continue
+        for f in pair.look(FIND, 0.6, h.cluster, every=True):
+            if f["uid"] != h.uid and me.trusts(f["uid"]) and not h.stop:
+                if strength(f) > strength(h.beacon()):
+                    h.moved = f
+                elif f["term"] >= h.term:
+                    h.term = f["term"] + 1
+
+
+def recall(tok, ids, busy, prefix):
+    """Print a conversation from its tokens."""
+    turns = tok.decode(ids, skip_special_tokens=False).split("<|im_start|>")[1:]
+    for i, t in enumerate(turns):
+        who, _, text = t.partition("\n")
+        text = text.removeprefix(prefix).split("<|im_end|>")[0]
+        last = busy and i == len(turns) - 1
+        print(f"you> {text}\n" if who == "user" else text + ("" if last else "\n\n"), end="", flush=True)
 
 
 def answer(h, ui, tok, chat, line):
@@ -438,7 +675,14 @@ def answer(h, ui, tok, chat, line):
     if len(chat) > h.ctx - 200:
         say("This conversation is full. Type /new to start another.")
         return []
-    got, shown = [], [""]
+    return stream(h, ui, tok, chat, [], 1000)
+
+
+def stream(h, ui, tok, prompt, done, goal):
+    """Print an answer as it is made. done: what was already answered elsewhere."""
+    h.turn = dict(state="busy", start=len(prompt), goal=goal)
+    got = [t for t in done if t != h.eos]
+    shown = [tok.decode(got) if got else ""]
 
     def emit(ts):
         got.extend(t for t in ts if t != h.eos)
@@ -446,11 +690,12 @@ def answer(h, ui, tok, chat, line):
         if not text.endswith("\ufffd"):       # wait for the rest of a character
             print(text[len(shown[0]):], end="", flush=True)
             shown[0] = text
-    out = h.generate(chat, 1000, emit=emit, hook=lambda h: ui.poll("\n", lines=False))
+    out = h.generate(prompt + done, goal - len(done), emit=emit, hook=lambda h: ui.poll("\n", lines=False))
     s = max(h.t_end - h.t_start, 1e-6)
     say(f"\n\n[{len(out)} tokens, {len(out) / s:.1f} per second, first words after "
         f"{h.stamps[0] - h.t_start + h.t_prefill:.1f}s]")
-    return chat + out
+    h.turn = dict(state="idle")
+    return prompt + done + out
 
 
 def show(h):
@@ -462,18 +707,29 @@ def show(h):
     for d in list(h.known.values()):
         if not d.cap and not d.failed and not h.is_dead(d):
             say(f"  {d.name}: receiving the model, {100 * (d.progress or 0):.0f}% done")
+    everyone, L = h.devs + h.spares, h.ends.cfg.L
+
+    def short(d):
+        return sum(x.cap for x in everyone if x is not d) < L
     if len(h.devs) > 1:
-        lost = [d.name for d in h.devs + h.spares if not h.is_local(d) and
-                sum(x.cap for x in h.devs + h.spares if x is not d) < h.ends.cfg.L]
-        slow = [d.name for d in h.exposed if d.name not in lost]
+        lost = [d.name for d in everyone if not h.is_local(d) and short(d)]
+        slow = [d.name for d in h.exposed if not h.is_local(d) and d.name not in lost]
         if lost:
             say(f"  Without {' or '.join(lost)} this model no longer fits: answers would wait until it is back.")
         if slow:
             say(f"  If {' or '.join(slow)} leaves, the conversation is read again first, which takes longer.")
-        say("  Any one of the other devices can vanish mid-answer. This one has to stay on." if not lost + slow else
-            "  This device has to stay on.")
+        if not lost + slow:
+            say("  Any one of the other devices can vanish mid-answer.")
     else:
         say("  Only one device is needed for this model right now.")
+    able, me = [w.name for w in h._able()], next((d for d in everyone if h.is_local(d)), None)
+    if not able:
+        say("  This one has to stay on until another device has a full copy and memory to spare.")
+    elif short(me):
+        say(f"  If this one leaves, {' or '.join(able)} keeps the chat, but can only answer once there is enough memory again.")
+    else:
+        say(f"  This one can vanish too: {' or '.join(able)} would take over"
+            + (", after rereading the conversation." if me in h.exposed or me in h.devs and len(h.devs) == 1 else "."))
 
 
 if __name__ == "__main__":

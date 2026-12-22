@@ -2,7 +2,8 @@
 
 Run one language model across your own computers. Their memory is combined, so a
 model too big for any one of them can run on all of them together. If one of them
-disappears in the middle of an answer, the others carry on from the same word.
+disappears in the middle of an answer, the others carry on from the same word. That
+includes the one you are typing on: another computer takes over and finishes.
 
 ## Set up
 
@@ -55,25 +56,38 @@ While chatting:
 | `/new` | start a new conversation |
 | `/quit` | stop |
 
+On the other computers you can type:
+
+| Command | What it does |
+|---|---|
+| `/here` | move the chat to this computer, even in the middle of an answer |
+| `/devices` | who holds what |
+| `/quit` | stop helping |
+
+`/quit` on the main computer ends the session for everyone. If it is closed, crashes,
+sleeps or loses its network instead, another computer takes over. When it is back, run
+`raidllm start` there as usual: it joins as a helper, and `/here` takes the chat back.
+
 `raidllm forget`, on another computer, makes it forget the main ones it knows.
 
 If a computer is not found by itself, use the address shown on the main one:
 `raidllm join 192.168.1.20:7420`. A firewall may ask for permission the first time.
-Only the main computer has to be reachable (TCP port 7420, and UDP 7421 for finding it).
+The main computer has to be reachable (TCP port 7420, and UDP 7421 for finding it).
+For others to take over from it, they must be allowed to receive connections as well.
 
 ## Models
 
-Compressed to about 5 bits per weight. Sizes are for the whole model, which every
-computer keeps on disk so it can take over for another.
+Compressed to about 5 bits per weight. Sizes include everything a computer needs to
+take over from any other, the main one too.
 
 | Model | On each disk | Download on the main computer |
 |---|---|---|
-| SmolLM2 1.7B | 1.0 GB | 3.4 GB |
-| Qwen3 1.7B | 0.9 GB | 4.1 GB |
-| Qwen3 4B | 2.3 GB | 8.0 GB |
-| Qwen3 8B | 4.3 GB | 16.4 GB |
-| Qwen3 14B | 8.3 GB | 29.5 GB |
-| Qwen3 32B | 19.5 GB | 65.5 GB |
+| SmolLM2 1.7B | 1.4 GB | 3.4 GB |
+| Qwen3 1.7B | 2.4 GB | 4.1 GB |
+| Qwen3 4B | 4.0 GB | 8.0 GB |
+| Qwen3 8B | 6.7 GB | 16.4 GB |
+| Qwen3 14B | 11.0 GB | 29.5 GB |
+| Qwen3 32B | 22.2 GB | 65.5 GB |
 
 The download is compressed piece by piece and each piece is then deleted, so it
 never needs that much disk at once. It can be interrupted and continues later.
@@ -90,8 +104,10 @@ never needs that much disk at once. It can be interrupted and continues later.
 - Keys are kept in `~/.raidllm`, readable only by you. There is no account and no
   server of ours. The internet is used only to download models, from Docker Hub.
 - Anyone on the same network can see that a main computer is running, and its name.
-- A computer you let in takes part in computing your conversation, so it could read
-  it. Only let in computers you trust.
+- A computer that takes over is recognised because the main one introduced it. It gets
+  a separate key for each of the others and never learns their own keys.
+- Every computer you let in holds a live copy of the conversation (in memory, not on
+  disk), and shows it when it takes over. Only let in computers you trust.
 
 ## How it survives a loss
 
@@ -102,18 +118,35 @@ silent they load the layers, use the copied memory, and the answer continues. If
 the neighbours have no room, the layers are split again and the conversation is read
 again, which takes longer. If the model no longer fits at all, the answer waits until
 a computer returns. Computers that come back, or join late, are added while it runs.
+
+**The main computer** is special in only a few ways: it has the text of the
+conversation, the list of who holds what, and the first and last step of the model.
+Every other computer keeps a live copy of all three, so leading is a role that can
+move. When the main one goes silent the others all go through the same list in the
+same order, so they agree on the next one without a vote. They keep their layers and
+memory while doing so, and the unfinished answer continues on the new one's screen.
+
+If the network splits, both halves may carry on. When they meet again the half with
+more computers keeps the chat, and the other joins it.
+
 The same copying is used between healthy computers to move layers and even out the
 load, for example after a loss.
 
 ## Limits
 
-- The main computer has to stay on.
+- New computers can only be paired while the original main computer is there.
+- Pressing `/quit` or Ctrl+C on the main computer ends the session; nobody takes over.
+- A computer only offers to take over if leading fits in its memory: 1.5 to 1.8 GB
+  for the Qwen3 models. If none has the room, the main computer has to stay on.
+- Right after work has moved between computers, the copies take a moment to fill. A
+  loss in that moment still loses no text, but the conversation has to be reread.
 - It computes on the processor only, not on graphics cards.
 - Reading a long text is slower than with uncompressed weights.
 - Text only, one conversation at a time, always the most likely word.
 - Tested with SmolLM2 1.7B and Qwen3 8B, as separate processes on one Linux machine.
-  The other models are checked against their published files but were not run. Not yet tested on Windows, on
-  a Mac or over real Wi-Fi.
+  Takeovers were also tested with a separate virtual network for each. The other
+  models are checked against their published files but were not run. Not yet tested
+  on Windows, on a Mac or over real Wi-Fi.
 
 ## Tests
 
@@ -127,6 +160,10 @@ python tests/layout.py
 
 ```bash
 RAIDLLM_HOME=~/.raidllm python tests/cluster.py kill
+```
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/takeover.py main
 ```
 
 ## Credits and license
