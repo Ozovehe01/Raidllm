@@ -9,7 +9,7 @@ disappears in the middle of an answer, the others carry on from the same word.
 On **every** computer (Python 3.10 or newer):
 
 ```bash
-pip install raidllm-0.3.0-py3-none-any.whl
+pip install https://github.com/Ozovehe01/Raidllm/archive/refs/heads/main.zip
 ```
 
 On Linux without an NVIDIA card, this first avoids a very large download:
