@@ -5,6 +5,7 @@ the fly and multiplied as integers. The inner loop is compiled on each device
 for its own processor the first time it is used: with the 8-bit dot-product
 instructions that PCs have, or as portable vector code elsewhere.
 """
+import threading
 import numpy as np
 import torch
 from llvmlite import binding, ir
@@ -12,6 +13,7 @@ from numba import config, njit, prange, set_num_threads, types
 from numba.extending import intrinsic
 
 B = 32                                        # weights per scale
+CPU = threading.Lock()                        # one calculation at a time, each on every core
 
 
 @njit(parallel=True, fastmath=True, nogil=True)
@@ -225,8 +227,239 @@ class Q4:
         xq, xs, xc = np.empty((n, c), np.int8), np.empty((n, c // B), np.float32), np.empty((n, c // B), np.float32)
         y = np.empty((n, self.p.shape[0]), np.float32)
         _round_inputs(x, xq, xs, xc)
-        _matmul(self.p, self.s, xq, xs, xc, y)
+        with CPU:
+            _matmul(self.p, self.s, xq, xs, xc, y)
         return torch.from_numpy(y)
+
+
+# ---- the published 4-bit form: weights 0..15, one scale and one offset (bfloat16) per 64
+W = 64
+
+
+def _kernel64(N):
+    """As _kernel, in steps of 64 weights. sb holds scale, offset, scale, offset...
+    Every rounding is fixed, so an answer does not depend on what else was
+    calculated with it, nor on the processor."""
+    @intrinsic
+    def dot(typingctx, w, sb, x, xs, xc, out, groups, cols):
+        def gen(ctx, b, sig, args):
+            w, sb, x, xs, xc, out, G, C = args
+            I16 = ir.IntType(16)
+            V8f, V8i, V16s, V32b = (ir.VectorType(t, n) for t, n in ((F, 8), (I32, 8), (I16, 16), (I8, 32)))
+
+            def load(p):
+                return b.load(b.bitcast(p, V32b.as_pointer()), align=1)
+
+            def spread(v):
+                u = ir.Constant(V8f, ir.Undefined)
+                return b.shuffle_vector(b.insert_element(u, v, I32(0)), u, _vec(I32, [0] * 8))
+
+            def wide(p):                      # bfloat16 is the upper half of a float
+                return b.bitcast(b.shl(b.zext(b.load(p), I32), I32(16)), F)
+
+            def call(name, ret, *a):
+                f = b.module.globals.get(name) or ir.Function(b.module, ir.FunctionType(ret, [x.type for x in a]), name)
+                return b.call(f, a)
+
+            def sums(us, qs):
+                """Eight partial sums of 64 products."""
+                if KIND == "vnni":
+                    t = _vec(I32, [0] * 8)
+                    for u, q in zip(us, qs):
+                        t = call("llvm.x86.avx512.vpdpbusd.256", V8i, t, b.bitcast(u, V8i), b.bitcast(q, V8i))
+                    return t
+                if KIND == "avx2":            # 15 * 127 * 4 cannot overflow 16 bits
+                    two = b.add(*[call("llvm.x86.avx2.pmadd.ub.sw", V16s, u, q) for u, q in zip(us, qs)])
+                    return call("llvm.x86.avx2.pmadd.wd", V8i, two, _vec(I16, [1] * 16))
+                t = None
+                for u, q in zip(us, qs):
+                    for k in (0, 16):
+                        m, V = _vec(I32, list(range(k, k + 16))), ir.VectorType(I32, 16)
+                        p = b.mul(b.zext(b.shuffle_vector(u, u, m), V), b.sext(b.shuffle_vector(q, q, m), V))
+                        p = b.add(b.shuffle_vector(p, p, _vec(I32, list(range(0, 16, 2)))),
+                                  b.shuffle_vector(p, p, _vec(I32, list(range(1, 16, 2)))))
+                        t = p if t is None else b.add(t, p)
+                return t
+            pre, loop, done = b.block, b.append_basic_block("loop"), b.append_basic_block("done")
+            b.branch(loop)
+            b.position_at_end(loop)
+            g = b.phi(I64)
+            g.add_incoming(I64(0), pre)
+            acc, off = [b.phi(V8f) for _ in range(N)], [b.phi(F) for _ in range(N)]
+            for v, o in zip(acc, off):
+                v.add_incoming(_vec(F, [0.0] * 8), pre)
+                o.add_incoming(F(0.0), pre)
+            nib = load(b.gep(w, [b.mul(g, I64(32))]))
+            us = [b.and_(nib, _vec(I8, [15] * 32)), b.lshr(nib, _vec(I8, [4] * 32))]
+            scale = spread(wide(b.gep(sb, [b.mul(g, I64(2))])))
+            base = wide(b.gep(sb, [b.add(b.mul(g, I64(2)), I64(1))]))
+            for n in range(N):
+                at = b.gep(x, [b.add(b.mul(I64(n), C), b.mul(g, I64(64)))])
+                t = b.sitofp(sums(us, [load(at), load(b.gep(at, [I64(32)]))]), V8f)
+                i = b.add(b.mul(I64(n), G), g)
+                acc[n].add_incoming(call("llvm.fma.v8f32", V8f, b.fmul(t, scale), spread(b.load(b.gep(xs, [i]))), acc[n]), loop)
+                off[n].add_incoming(call("llvm.fma.f32", F, base, b.load(b.gep(xc, [i])), off[n]), loop)
+            nxt = b.add(g, I64(1))
+            g.add_incoming(nxt, loop)
+            b.cbranch(b.icmp_signed("<", nxt, G), loop, done)
+            b.position_at_end(done)
+            for n in range(N):
+                v = acc[n].incomings[1][0]
+                for k in (4, 2, 1):
+                    v = b.fadd(*[b.shuffle_vector(v, v, _vec(I32, list(range(z, z + k)))) for z in (0, k)])
+                b.store(b.fadd(b.extract_element(v, I32(0)), off[n].incomings[1][0]), b.gep(out, [I64(n)]))
+            return ctx.get_dummy_value()
+        return types.void(w, sb, x, xs, xc, out, types.intp, types.intp), gen
+    return dot
+
+
+_off1, _off4 = _kernel64(1), _kernel64(4)
+
+
+@intrinsic
+def _u8(typingctx, a):
+    """An address as a pointer to bytes."""
+    return types.CPointer(types.uint8)(types.intp), lambda ctx, b, sig, v: b.inttoptr(v[0], I8.as_pointer())
+
+
+@intrinsic
+def _u16(typingctx, a):
+    return types.CPointer(types.uint16)(types.intp), lambda ctx, b, sig, v: b.inttoptr(v[0], ir.IntType(16).as_pointer())
+
+
+@njit(fastmath=True, nogil=True)
+def _round64(x, xq, xs, xc):
+    for n in range(x.shape[0]):
+        for g in range(x.shape[1] // 64):
+            r = x[n, g * 64:g * 64 + 64]
+            m = np.float32(0)
+            for i in range(64):
+                m = max(m, abs(r[i]))
+            s = m / np.float32(127)
+            xs[n, g] = s
+            inv = np.float32(1) / s if s > 0 else np.float32(0)
+            o = xq[n, g * 64:g * 64 + 64]
+            t = 0
+            for i in range(64):
+                o[i] = np.int8(np.rint(r[i] * inv))
+                t += o[i]
+            xc[n, g] = np.float32(t) * s
+
+
+@njit(fastmath=True, nogil=True)
+def _rows(w, sb, r0, r1, xq, xs, xc, y, y0):
+    """Rows r0..r1 of one matrix times every input, into y[y0:]."""
+    N, C, G, out = xq.shape[0], xq.shape[1], xs.shape[1], np.empty(4, np.float32)
+    for n in range(0, N, 4):
+        if n + 4 <= N:
+            for r in range(r0, r1):
+                _off4(_u8(w + r * (C // 2)), _u16(sb + r * G * 4), _at(_ptr(xq), n * C), _at(_ptr(xs), n * G),
+                      _at(_ptr(xc), n * G), _ptr(out), G, C)
+                for i in range(4):
+                    y[y0 + n + i, r] = out[i]
+        else:
+            for i in range(n, N):
+                for r in range(r0, r1):
+                    _off1(_u8(w + r * (C // 2)), _u16(sb + r * G * 4), _at(_ptr(xq), i * C), _at(_ptr(xs), i * G),
+                          _at(_ptr(xc), i * G), _ptr(out), G, C)
+                    y[y0 + i, r] = out[0]
+
+
+@njit(parallel=True, fastmath=True, nogil=True)
+def _matmul64(w, sb, R, xq, xs, xc, y):
+    for blk in prange((R + 15) // 16):
+        _rows(w, sb, blk * 16, min(R, blk * 16 + 16), xq, xs, xc, y, 0)
+
+
+@njit(parallel=True, fastmath=True, nogil=True)
+def _experts(addr, off, ff, first, xq, xs, xc, y):
+    """The expert stored at addr[j] works on inputs first[j]..first[j + 1]."""
+    J, d, BL = len(addr), xq.shape[1], 32
+    P = first[J]
+    h = np.empty((P, ff), np.float32)
+    T1 = (ff + BL - 1) // BL
+    for t in prange(J * T1):
+        j, r = t // T1, (t % T1) * BL
+        a, b, e = first[j], first[j + 1], min(ff, r + BL)
+        g = np.empty((b - a, ff), np.float32)
+        _rows(addr[j] + off[0], addr[j] + off[1], r, e, xq[a:b], xs[a:b], xc[a:b], g, 0)
+        _rows(addr[j] + off[2], addr[j] + off[3], r, e, xq[a:b], xs[a:b], xc[a:b], h, a)
+        for i in range(a, b):
+            for k in range(r, e):
+                h[i, k] *= g[i - a, k] / (np.float32(1) + np.exp(-g[i - a, k]))
+    G = ff // 64
+    hq, hs, hc = np.empty((P, ff), np.int8), np.empty((P, G), np.float32), np.empty((P, G), np.float32)
+    for i in prange(P):
+        _round64(h[i:i + 1], hq[i:i + 1], hs[i:i + 1], hc[i:i + 1])
+    T2 = (d + BL * 2 - 1) // (BL * 2)
+    for t in prange(J * T2):
+        j, r = t // T2, (t % T2) * BL * 2
+        a, b = first[j], first[j + 1]
+        _rows(addr[j] + off[4], addr[j] + off[5], r, min(d, r + BL * 2), hq[a:b], hs[a:b], hc[a:b], y, a)
+
+
+def _rounded(x):
+    n, c = x.shape
+    q = np.empty((n, c), np.int8), np.empty((n, c // W), np.float32), np.empty((n, c // W), np.float32)
+    _round64(x.float().contiguous().numpy(), *q)
+    return q
+
+
+class Q4o:
+    """A matrix in the published form; multiply() is F.linear."""
+
+    def __init__(self, p, sb):
+        self.p, self.sb = p.contiguous().numpy(), sb.contiguous().numpy()
+
+    def multiply(self, x):
+        y = np.empty((len(x), len(self.p)), np.float32)
+        with CPU:
+            _matmul64(self.p.ctypes.data, self.sb.ctypes.data, len(self.p), *_rounded(x), y)
+        return torch.from_numpy(y)
+
+
+def repack(w, s, b):
+    """Another order for the same numbers: not a single weight changes."""
+    v = w.contiguous().numpy().view(np.uint8)
+    v = np.stack([v & 15, v >> 4], -1).reshape(*w.shape[:-1], -1, 64)
+    p = (v[..., :32] | v[..., 32:] << 4).reshape(*w.shape[:-1], -1)
+    return torch.from_numpy(p), torch.stack([s, b], -1).flatten(-2).contiguous().view(torch.uint16)
+
+
+def expand64(p, sb):
+    """Back to plain numbers: rows of the published form."""
+    s, b = sb.contiguous().view(torch.bfloat16).float().view(len(p), -1, 2).unbind(-1)
+    p = p.view(len(p), -1, 32)
+    q = torch.cat([p & 15, p >> 4], -1).float()
+    return (q * s[..., None] + b[..., None]).reshape(len(p), -1)
+
+
+def parts(d, ff):
+    """Where the pieces of one expert are: gate, up, down, each weights then scales; and its size."""
+    off, at = [], 0
+    for r, c in ((ff, d), (ff, d), (d, ff)):
+        off += [at, at + r * c // 2]
+        at += r * c // 2 + r * c // W * 4
+    return np.array(off, np.int64), at
+
+
+def experts(addr, x, jobs, d, ff):
+    """jobs: for each address, which rows of x it works on. Returns their outputs in order."""
+    first = np.concatenate([[0], np.cumsum([len(j) for j in jobs])]).astype(np.int64)
+    at = np.concatenate(jobs).astype(np.int64)
+    y = np.empty((first[-1], d), np.float32)
+    x = [q[at] for q in _rounded(x)]
+    with CPU:
+        _experts(np.array(addr, np.int64), parts(d, ff)[0], ff, first, *x, y)
+    return torch.from_numpy(y)
+
+
+def warm_experts():
+    """The same for the parts that only expert models use."""
+    m = Q4o(torch.zeros(16, 64, dtype=torch.uint8), torch.zeros(16, 4, dtype=torch.uint16))
+    m.multiply(torch.randn(5, 128))
+    box = np.zeros(parts(64, 64)[1], np.uint8)
+    experts([box.ctypes.data], torch.randn(5, 64), [[0, 1, 2, 3, 4]], 64, 64)
 
 
 def warmup(threads):

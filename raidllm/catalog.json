@@ -453,5 +453,64 @@
    ]
   ],
   "note": "the smartest here, slow on most computers"
+ },
+ "qwen3-30b-experts": {
+  "title": "Qwen3 30B with experts",
+  "repo": "ai/qwen3",
+  "end": 151645,
+  "prefix": "",
+  "q4": true,
+  "form": "ready",
+  "guesser": "qwen3-0.6b",
+  "shape": {
+   "d": 2048,
+   "L": 48,
+   "ff": 6144,
+   "h": 32,
+   "kvh": 4,
+   "hd": 128,
+   "vocab": 151936,
+   "experts": 128,
+   "pick": 8,
+   "eff": 768
+  },
+  "files": [
+   [
+    "config.json",
+    10866,
+    "e1caf81b25b71686af871f1147290a81cbcb81283b638f98957293990e031417"
+   ],
+   [
+    "model-00001-of-00004.safetensors",
+    5321473414,
+    "70919a0f0b7d86c3100e30dfc2c72eb29909b841f9414b9c5ae3e8673ec9ff8c"
+   ],
+   [
+    "model-00002-of-00004.safetensors",
+    5366644780,
+    "1a0387973b19b0bac1201358d1f56989deaf595da34f307ec29777fa6f8469b8"
+   ],
+   [
+    "model-00003-of-00004.safetensors",
+    5276887419,
+    "d1a627729b2791dba7db5cda5dd0d24ea4c44c5131981c258598d5d0c80e0df3"
+   ],
+   [
+    "model-00004-of-00004.safetensors",
+    1216066381,
+    "b02f0e9f626bd2f5bb41e057216c9d6f594ddeac91cc3f2161cc935d050a12c6"
+   ],
+   [
+    "model.safetensors.index.json",
+    119598,
+    "c100efb419233c6be585014ebd9f5a8c2a4fe9de63be6271172f0f70f1c315ea"
+   ],
+   [
+    "tokenizer.json",
+    11422654,
+    "aeb13307a71acd8fe81861d94ad54ab689df773318809eed3cbe794b4492dae4"
+   ]
+  ],
+  "note": "smart and quick for its size: 128 experts, 8 at a time"
  }
 }

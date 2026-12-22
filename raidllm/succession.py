@@ -326,7 +326,7 @@ class Standby:
     def _finish(self, conn, j):
         """Wait for the helper's part, then warm the files a takeover will need."""
         sets = ((j["model"], j["files"]), (j["guesser"], j["gfiles"]))
-        while not all(os.path.exists(os.path.join(fetch.folder(m), f)) for m, fs in sets for f in fs):
+        while not all(os.path.exists(os.path.join(fetch.folder(m), f)) for m, fs in sets for f in fetch.must(fs)):
             time.sleep(0.3)
             if j is not self.job or conn.closed:
                 return

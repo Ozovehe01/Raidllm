@@ -887,11 +887,15 @@ def facts(h):
     everyone, L = h.devs + h.spares, h.ends.cfg.L
 
     def short(d):
+        if h.every:                           # an expert model runs with half of it on disks
+            return sum(x.room for x in everyone if x is not d) < L * (everyone[0].dense + len(h.every) / L * everyone[0].size) / 2
         return sum(x.cap for x in everyone if x is not d) < L
+    sole, copied = h.alone() if h.every and len(everyone) > 1 else ({}, 1)
     lost = [d.name for d in everyone if not h.is_local(d) and short(d)] if len(h.devs) > 1 else []
     me = next((d for d in everyone if h.is_local(d)), None)
     return dict(lost=lost, slow=[d.name for d in h.exposed if not h.is_local(d) and d.name not in lost] if len(h.devs) > 1 else [],
-                able=[w.name for w in h._able()], short=short(me),
+                able=[w.name for w in h._able()], short=short(me), copied=round(copied, 2), experts=bool(h.every),
+                sole=[h.door.name if h.is_local(d) else n for n, d in sole.items()], disk=round(h.short / max(len(h.every), 1), 2),
                 reread=me in h.exposed or me in h.devs and len(h.devs) == 1)
 
 
@@ -932,7 +936,7 @@ class Screen:
         key = [(d.id, d.info.get("ram"), sorted(d.info.get("stored", {}))) for d in known if d.info]
         if known and all(d.info for d in known) and (key, st["phase"]) != self.key:
             self.key = key, st["phase"]
-            opts = choose.options([(d.info, h.is_local(d)) for d in known], h.ctx)
+            opts = choose.options([(d.info, h.is_local(d)) for d in known], h.ctx, running=h.model if h.current else None)
             best = choose.recommend(opts)
             self.opts = [dict({k: o.get(k) for k in ("name", "title", "note", "state", "why", "speed", "safe", "ready", "download", "need", "uses")},
                               best=o is best) for o in opts]
@@ -942,7 +946,7 @@ class Screen:
         def one(d):
             hs = heirs(devs, devs.index(d)) if d in devs else []
             return dict(uid=d.uid, name=h.names.get(d.uid) or (h.door.name if h.is_local(d) else d.name), lead=h.is_local(d),
-                        lo=d.lo, hi=d.hi, cap=d.cap, ram=d.info.get("ram"), direct=d.direct, able=d.uid in able,
+                        lo=d.lo, hi=d.hi, cap=d.cap if d.fit is None else min(d.cap, d.fit), experts=round(len(d.ram) / len(h.every), 2) if h.every else None, ram=d.info.get("ram"), direct=d.direct, able=d.uid in able,
                         failed=d.failed or None, got=round(d.progress, 2) if d.progress is not None and not d.cap else None,
                         heirs=[[x.uid, a, b] for x, a, b in hs] if fits(hs) else [])
         return dict(phase="memory" if time.monotonic() - st["short"] < 0.6 else st["phase"], work=st["work"], problem=st["problem"],
@@ -959,18 +963,22 @@ def show(h):
     for d in h.devs:
         say(f"  {d.name}: layers {d.lo + 1}-{d.hi}, sends {'direct' if d.direct else 'relayed through this device'}")
     for d in h.spares:
-        say(f"  {d.name}: standing by")
+        say(f"  {d.name}: " + (f"holds {len(d.ram)} of {len(h.every)} groups of experts" if d.ram else "standing by"))
     for d in list(h.known.values()):
         if not d.cap and not d.failed and not h.is_dead(d):
             say(f"  {d.name}: receiving the model, {100 * (d.progress or 0):.0f}% done")
     f = facts(h)
     lost, slow, able = f["lost"], f["slow"], f["able"]
+    if f["disk"]:
+        say(f"  {f['disk']:.0%} of the experts do not fit in anyone's memory and are read from disk, which is slower.")
+    if f["sole"]:
+        say(f"  Copying experts: {f['copied']:.0%} are on two computers. Until all are, {' and '.join(f['sole'])} should stay.")
     if len(h.devs) > 1:
         if lost:
             say(f"  Without {' or '.join(lost)} this model no longer fits: answers would wait until it is back.")
         if slow:
             say(f"  If {' or '.join(slow)} leaves, the conversation is read again first, which takes longer.")
-        if not lost + slow:
+        if not lost + slow + f["sole"]:
             say("  Any one of the other devices can vanish mid-answer.")
     else:
         say("  Only one device is needed for this model right now.")

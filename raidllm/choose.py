@@ -1,7 +1,7 @@
 """Which models fit the devices that are here right now, and how well."""
 import shutil
 from . import fetch
-from .head import NoRoom, plan
+from .head import NoRoom, split
 from .worker import usable
 
 OK, TIGHT, NO = "ok", "tight", "no"
@@ -11,10 +11,10 @@ class _D:
     """Stand-in for a device, with the capacity it would have for one model."""
 
     def __init__(self, id, cap, ms):
-        self.id, self.cap, self.ms = id, cap, ms
+        self.id, self.cap, self.ms, self.fit, self.room, self.dense, self.size = id, cap, ms, None, 0, 0, 0
 
 
-def weigh(name, devices, ctx, main_free_disk):
+def weigh(name, devices, ctx, main_free_disk, running=None):
     """devices: [(info, is_main)]. info comes from each device's own report."""
     m = fetch.CATALOG[name]
     L, per, params = m["shape"]["L"], fetch.layer_ram(m, ctx), fetch._params(m)
@@ -22,25 +22,38 @@ def weigh(name, devices, ctx, main_free_disk):
     for i, (info, is_main) in enumerate(devices):
         room = usable(info["ram"] - (fetch.head_ram(m, ctx) if is_main else 0))
         cap = int(min(L, room // per))
-        if not is_main and share - info["stored"].get(name, 0) > info["disk"] * 0.95:
-            cap = 0                           # cannot store its copy of the model
-        sims.append(_D(i, cap, 1.2 * params / max(info["rate"], 1) * 1000))
-    out = dict(name=name, title=m["title"], note=m.get("note", ""), ready=fetch.manifest(name) is not None,
+        part = share
+        if "experts" in m["shape"]:           # it stores what it holds, and copies of about as much
+            part = min(share, 2 * room)
+        if not is_main and part - info["stored"].get(name, 0) > info["disk"] * 0.95:
+            cap = room = 0                    # cannot store its copy of the model
+        d = _D(i, cap, 1.2 * params / max(info["rate"], 1) * 1000)
+        if "experts" in m["shape"]:
+            d.dense = per - fetch.experts_ram(m)
+            d.size, d.every = fetch.experts_ram(m), [(0, 0)]
+            d.fit, d.room, d.cap = cap, room, int(min(L, room // d.dense))
+        sims.append(d)
+    out = dict(name=name, title=m["title"], note=m.get("note", ""), ready=name == running or fetch.complete(name),
                download=fetch.download_size(m), need=L * per + fetch.head_ram(m, ctx))
     if not out["ready"]:
-        biggest = max(s for f, s, _ in m["files"])
+        biggest = max((s for f, s, _ in m["files"]), default=0)
         own = share + m["shape"]["vocab"] * m["shape"]["d"] * 2.625 + biggest
         if own > main_free_disk * 0.95:
             why = f"needs {own / 1e9:.0f} GB of free disk here"
     try:
-        p = plan(sims, L)
+        p = split(sims, L)
     except NoRoom:
         return dict(out, state=NO, why=why or "too big for these devices")
     if why:
         return dict(out, state=NO, why=why)
-    total = sum(d.cap for d in sims)
     others = [d for d, (_, is_main) in zip(sims, devices) if not is_main and d.cap]
-    out["safe"] = bool(others) and all(total - d.cap >= L for d in others)
+    if "experts" in m["shape"]:               # without one of them, half may come from disks
+        total = sum(d.room for d in sims)
+        out["safe"] = bool(others) and all(total - d.room >= L * per / 2 for d in others)
+        out["disk"] = max(0, round(1 - total / (L * per), 2))
+    else:
+        total = sum(d.cap for d in sims)
+        out["safe"] = bool(others) and all(total - d.cap >= L for d in others)
     stages = [(hi - lo) * d.ms / 1000 for d, lo, hi in p]
     # About three tokens land between wrong guesses; a wrong guess costs one full
     # pass. The main device also does the guessing and the final scoring.
@@ -52,9 +65,9 @@ def weigh(name, devices, ctx, main_free_disk):
     return dict(out, state=OK if out["speed"] >= 2 else TIGHT)
 
 
-def options(devices, ctx, home=None):
+def options(devices, ctx, home=None, running=None):
     disk = shutil.disk_usage(home or fetch.HOME).free
-    return [weigh(n, devices, ctx, disk) for n, m in fetch.CATALOG.items() if not m.get("hidden")]
+    return [weigh(n, devices, ctx, disk, running) for n, m in fetch.CATALOG.items() if not m.get("hidden")]
 
 
 def recommend(opts):

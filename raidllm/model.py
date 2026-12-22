@@ -13,8 +13,12 @@ import json, os, time
 import torch, torch.nn.functional as F
 import numpy as np
 
+from . import experts
+
 DT = torch.bfloat16
-KINDS = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "U8": torch.uint8}
+FEW = 16                                      # up to so many words at once are guesses, not reading
+KINDS = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "U8": torch.uint8,
+         "U16": torch.uint16, "U32": torch.uint32}
 
 
 class Weights:
@@ -52,7 +56,7 @@ class Weights:
     def rows(self, name, idx):
         """Selected rows only, so a huge embedding table never enters RAM."""
         m = self.meta[name]
-        w = m["shape"][1] * 2
+        w = m["shape"][1] * (1 if m["dtype"] == "U8" else 2)
         return torch.stack([self._read(m["data_offsets"][0] + i * w, w) for i in idx]).view(KINDS[m["dtype"]])
 
 
@@ -63,6 +67,8 @@ class Config:
         self.h, self.kvh = c["num_attention_heads"], c.get("num_key_value_heads", c["num_attention_heads"])
         self.hd = c.get("head_dim") or self.d // self.h
         self.eps, self.theta = c["rms_norm_eps"], c.get("rope_theta", 10000.0)
+        self.experts, self.pick = c.get("num_experts") or 0, c.get("num_experts_per_tok", 0)
+        self.eff, self.norm_pick = c.get("moe_intermediate_size", 0), c.get("norm_topk_prob", False)
         self.path = path
 
 
@@ -85,6 +91,9 @@ class Full:
 
 
 def matrix(f, name, dt):
+    if name + ".sb" in f.meta:
+        from .q4 import Q4o
+        return Q4o(f.get(name + ".p"), f.get(name + ".sb"))
     if name + ".p" in f.meta:
         from .q4 import Q4
         return Q4(f.get(name + ".p"), f.get(name + ".s"))
@@ -94,13 +103,15 @@ def matrix(f, name, dt):
 class Slice:
     """Layers [lo, hi), able to grow or shrink while a conversation is live."""
 
-    def __init__(self, path, lo, hi, ctx=2048, dtype=DT):
+    def __init__(self, path, lo, hi, ctx=2048, dtype=DT, budget=None, pool=None):
         self.cfg, self.ctx, self.dt = Config(path), ctx, dtype
         c = self.cfg
         inv = 1.0 / (c.theta ** (torch.arange(0, c.hd, 2).float() / c.hd))
         ang = torch.outer(torch.arange(ctx).float(), inv)
         self.cos, self.sin = torch.cat([ang, ang], -1).cos(), torch.cat([ang, ang], -1).sin()
-        self.w, self.kv = {}, {}
+        self.w, self.kv, self.pool, self.seen = {}, {}, None, None
+        if c.experts:                         # pool: who works out the experts
+            self.pool = pool or experts.Local(experts.Store(path, c, budget))
         self.tags = torch.full((ctx,), -1, dtype=torch.int32)
         self.load(range(lo, hi))
         self.lo, self.hi = lo, hi
@@ -110,9 +121,13 @@ class Slice:
         for i in layers:
             if i not in self.w:
                 with Weights(layer_file(self.cfg.path, i)) as f:
-                    w = {k: matrix(f, k, self.dt) for k in ("q", "k", "v", "o", "gate", "up", "down")}
-                    w.update({k: f.get(k).float() for k in ("n1", "n2", "qn", "kn") if k in f.meta})
+                    w = {k: matrix(f, k, self.dt) for k in ("q", "k", "v", "o") + (() if self.pool else ("gate", "up", "down"))}
+                    w.update({k: f.get(k).float() for k in ("n1", "n2", "qn", "kn", "router") if k in f.meta})
+                    if "router" in w:         # precise enough that company does not matter
+                        w["router"] = w["router"].double()
                     self.w[i] = w
+                if self.pool:
+                    self.pool.load([i])
 
     def ensure_kv(self, layers):
         c = self.cfg
@@ -122,7 +137,8 @@ class Slice:
 
     def drop(self, layers):
         for i in layers:
-            self.w.pop(i, None)
+            if self.w.pop(i, None) and self.pool:
+                self.pool.drop(i)
             self.kv.pop(i, None)
 
     def _rot(self, x, p, n):
@@ -138,8 +154,8 @@ class Slice:
         layers = range(self.lo, self.hi) if layers is None else layers
         self.ensure_kv(layers)
         x = x.to(self.dt)
-        mask = None
-        if n > 1:
+        mask, alone = None, n <= FEW
+        if not alone:
             mask = torch.ones(n, p + n, dtype=torch.bool).tril(p)
         for i in layers:
             w = self.w[i]
@@ -157,10 +173,18 @@ class Slice:
             if c.kvh != c.h:
                 r = c.h // c.kvh
                 K, V = K.repeat_interleave(r, 0), V.repeat_interleave(r, 0)
-            a = F.scaled_dot_product_attention(self._rot(q, p, n)[None], K[None], V[None], attn_mask=mask)[0]
+            q = self._rot(q, p, n)
+            if alone:                         # word by word: guessing ahead cannot change even the last bit
+                a = torch.cat([F.scaled_dot_product_attention(q[None, :, j:j + 1], K[None, :, :p + j + 1], V[None, :, :p + j + 1])[0]
+                               for j in range(n)], 1)
+            else:
+                a = F.scaled_dot_product_attention(q[None], K[None], V[None], attn_mask=mask)[0]
             x = x + w["o"].multiply(a.transpose(0, 1).reshape(n, c.h * c.hd))
             y = rms(x, w["n2"], c.eps)
-            x = x + w["down"].multiply(F.silu(w["gate"].multiply(y)) * w["up"].multiply(y))
+            if self.pool:
+                x = x + experts.mix(y, w["router"], c, i, self.pool, self.seen)
+            else:
+                x = x + w["down"].multiply(F.silu(w["gate"].multiply(y)) * w["up"].multiply(y))
             x = x.to(DT).to(self.dt)
         return x.to(DT)
 
@@ -168,6 +192,11 @@ class Slice:
 def is_q4(path):
     with Weights(layer_file(path, 0)) as f:
         return "q.p" in f.meta
+
+
+def dense_ram(cfg, ctx):
+    """Bytes one layer of an expert model needs without its experts."""
+    return os.path.getsize(layer_file(cfg.path, 0)) + 2 * cfg.kvh * cfg.hd * ctx * 4
 
 
 def best_dtype(path):
@@ -193,7 +222,7 @@ class Ends:
     """Embedding, final norm and output layer. Only the main device has these."""
 
     def __init__(self, path, dtype=None):
-        self.cfg, self.dt = Config(path), dtype or best_dtype(path)[0]
+        self.cfg, self.dt = Config(path), dtype or (torch.float32 if is_q4(path) else best_dtype(path)[0])
         self.f = Weights(os.path.join(path, "head.safetensors"))
         self.norm = self.f.get("norm").float()
         self.out = matrix(self.f, "out" if "out.p" in self.f.meta or "out" in self.f.meta else "embed", self.dt)
@@ -204,8 +233,14 @@ class Ends:
         if new:
             if len(self.rows) > 20000:
                 self.rows, new = {}, list(set(toks))
-            self.rows.update(zip(new, self.f.rows("embed", new)))
+            self.rows.update(zip(new, self._table(new)))
         return torch.stack([self.rows[t] for t in toks]).to(DT)
+
+    def _table(self, idx):
+        if "embed" in self.f.meta:
+            return self.f.rows("embed", idx)
+        from .q4 import expand64
+        return expand64(self.f.rows("embed.p", idx), self.f.rows("embed.sb", idx))
 
     @torch.inference_mode()
     def logits(self, x):

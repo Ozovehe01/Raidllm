@@ -10,9 +10,13 @@ from safetensors.torch import save_file
 
 HOME = os.environ.get("RAIDLLM_HOME", os.path.join(os.path.expanduser("~"), ".raidllm"))
 CATALOG = json.load(open(os.path.join(os.path.dirname(__file__), "catalog.json")))
+if os.path.exists(os.path.join(HOME, "catalog.json")):        # models you prepared yourself
+    CATALOG.update(json.load(open(os.path.join(HOME, "catalog.json"))))
 NAMES = {"input_layernorm": "n1", "post_attention_layernorm": "n2", "self_attn.q_norm": "qn",
          "self_attn.k_norm": "kn", "self_attn.q_proj": "q", "self_attn.k_proj": "k", "self_attn.v_proj": "v",
-         "self_attn.o_proj": "o", "mlp.gate_proj": "gate", "mlp.up_proj": "up", "mlp.down_proj": "down"}
+         "self_attn.o_proj": "o", "mlp.gate_proj": "gate", "mlp.up_proj": "up", "mlp.down_proj": "down",
+         "mlp.gate": "router", "mlp.switch_mlp.gate_proj": "gate", "mlp.switch_mlp.up_proj": "up",
+         "mlp.switch_mlp.down_proj": "down"}
 
 
 def folder(name):
@@ -21,20 +25,37 @@ def folder(name):
 
 # ---- sizes, known before anything is downloaded
 def _params(m):
+    """Numbers in one layer that are read for every word."""
     c = m["shape"]
-    return 2 * c["d"] * c["hd"] * (c["h"] + c["kvh"]) + 3 * c["d"] * c["ff"]
+    return 2 * c["d"] * c["hd"] * (c["h"] + c["kvh"]) + 3 * c["d"] * (c["pick"] * c["eff"] if "experts" in c else c["ff"])
+
+
+def _stored(m):
+    """Numbers in one layer altogether: in an expert model, most rest at any moment."""
+    c = m["shape"]
+    return _params(m) + (3 * c["d"] * c["eff"] * (c["experts"] - c["pick"]) if "experts" in c else 0)
+
+
+def weight(m):
+    """Bytes per number."""
+    return 0.5625 if m.get("form") == "ready" else 0.625 if m["q4"] else 2
 
 
 def layer_ram(m, ctx):
     """RAM for one layer: weights plus conversation memory."""
     c = m["shape"]
-    x, kv = (0.625, 4) if m["q4"] else (2, 2)
-    return _params(m) * x + 2 * c["kvh"] * c["hd"] * ctx * kv
+    return _stored(m) * weight(m) + 2 * c["kvh"] * c["hd"] * ctx * (4 if m["q4"] else 2)
+
+
+def experts_ram(m):
+    """RAM for all experts of one layer."""
+    c = m["shape"]
+    return 3 * c["d"] * c["eff"] * c["experts"] * weight(m)
 
 
 def share_size(m):
     """What every device has to store on disk."""
-    return m["shape"]["L"] * _params(m) * (0.625 if m["q4"] else 2)
+    return m["shape"]["L"] * _stored(m) * weight(m)
 
 
 def lead_size(m):
@@ -152,16 +173,63 @@ def layers_only(m):
     return {f: v for f, v in m.items() if f not in EXTRA}
 
 
+def must(files):
+    """What a device needs before it can start. Experts arrive while it works."""
+    return [f for f in files if not f.startswith("experts-")]
+
+
+def complete(name):
+    m = manifest(name)
+    return m is not None and all(os.path.exists(os.path.join(folder(name), f)) for f in m)
+
+
 def safe(name, files):
     """File names come from another device: nothing outside the model's folder."""
     return bool(re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name)) and all(
-        f in EXTRA or re.fullmatch(r"config\.json|layer-\d{3}\.safetensors", f) for f in files)
+        f in EXTRA or re.fullmatch(r"config\.json|layer-\d{3}\.safetensors|experts-\d{3}-\d{2}\.bin", f) for f in files)
 
 
 def _write(path, file, tensors):
     p = os.path.join(path, file)
     save_file({k: v.contiguous() for k, v in tensors.items()}, p + ".part")
     os.replace(p + ".part", p)
+
+
+def _outputs(f, m):
+    """The files made from one group of tensors."""
+    if f.startswith("experts-"):
+        from .experts import stripes
+        return [f"{f}-{s:02d}.bin" for s in range(stripes(m["shape"]["experts"]))]
+    return [f]
+
+
+def _join(ts):
+    """Published 4-bit pieces (weight, scales, biases) of each matrix, put together."""
+    from .q4 import repack
+    out = {}
+    for k in {k.split("/")[0] for k in ts}:
+        if k + "/scales" not in ts:
+            out[k] = ts[k].float()
+        elif k == "router":                   # 8-bit and tiny: kept as plain numbers
+            w = ts[k].contiguous().view(torch.uint8).float().view(*ts[k + "/scales"].shape, -1)
+            out[k] = (w * ts[k + "/scales"].float()[..., None] + ts[k + "/biases"].float()[..., None]).flatten(1)
+        else:
+            out[k + ".p"], out[k + ".sb"] = repack(ts[k], ts[k + "/scales"], ts[k + "/biases"])
+    return out
+
+
+def _write_experts(path, f, ts):
+    """One file per stripe, each expert in one piece: gate, up, down."""
+    from .experts import STRIPE
+    t = _join(ts)
+    pieces = [t[k + x].contiguous().view(torch.uint8).numpy() for k in ("gate", "up", "down") for x in (".p", ".sb")]
+    for s in range((len(pieces[0]) + STRIPE - 1) // STRIPE):
+        p = os.path.join(path, f"{f}-{s:02d}.bin")
+        with open(p + ".part", "wb") as o:
+            for e in range(s * STRIPE, min(len(pieces[0]), (s + 1) * STRIPE)):
+                for x in pieces:
+                    o.write(x[e].tobytes())
+        os.replace(p + ".part", p)
 
 
 def _pack(tensors, q4):
@@ -179,17 +247,18 @@ def _pack(tensors, q4):
 
 def _target(t):
     """Which output file and short name a downloaded tensor belongs to."""
-    t = t.removeprefix("model.")
+    t, kind = t.removeprefix("model.").rsplit(".", 1)
+    kind = "" if kind == "weight" else "/" + kind
     if t.startswith("layers."):
         _, i, rest = t.split(".", 2)
-        return f"layer-{int(i):03d}.safetensors", NAMES[rest.removesuffix(".weight")]
-    return "head.safetensors", {"embed_tokens.weight": "embed", "norm.weight": "norm", "lm_head.weight": "out"}[t]
+        return (f"experts-{int(i):03d}" if "switch_mlp" in rest else f"layer-{int(i):03d}.safetensors"), NAMES[rest] + kind
+    return "head.safetensors", {"embed_tokens": "embed", "norm": "norm", "lm_head": "out"}[t] + kind
 
 
 def prepare(name, say=print):
     """Download, check, compress and split a model. Safe to interrupt."""
     from .model import Config, Weights
-    if manifest(name):
+    if complete(name):
         return folder(name)
     m, path = CATALOG[name], folder(name)
     raw = os.path.join(path, "raw")
@@ -199,7 +268,7 @@ def prepare(name, say=print):
         if not f.endswith(".safetensors"):
             _download(m["repo"], f, *files[f], os.path.join(path, f), f)
     c, want = Config(path), m["shape"]
-    if [c.d, c.L, c.ff, c.h, c.kvh, c.hd] != [want[k] for k in ("d", "L", "ff", "h", "kvh", "hd")]:
+    if [c.d, c.L, c.ff, c.h, c.kvh, c.hd, c.experts] != [want.get(k, 0) for k in ("d", "L", "ff", "h", "kvh", "hd", "experts")]:
         raise SystemExit(f"{name}: the catalog does not match the model")
     idx = os.path.join(path, "model.safetensors.index.json")
     shards = [f for f in files if f.endswith(".safetensors")]
@@ -212,7 +281,7 @@ def prepare(name, say=print):
             expect.setdefault(f, set()).add(k)
 
     def missing(f):
-        return not os.path.exists(os.path.join(path, f))
+        return not all(os.path.exists(os.path.join(path, x)) for x in _outputs(f, m))
     if where:
         expected(where)
     for n, sh in enumerate(shards):
@@ -229,9 +298,14 @@ def prepare(name, say=print):
                     parts.setdefault(f, {})[k] = w.get(t)
                     if set(parts[f]) == expect[f]:
                         ts = parts.pop(f)
-                        if f == "head.safetensors" and m["q4"] and "out" not in ts:
-                            ts["out"] = ts["embed"]      # shared table: compress a copy for output
-                        _write(path, f, _pack(ts, m["q4"]))
+                        if f.startswith("experts-"):
+                            _write_experts(path, f, ts)
+                        elif m.get("form") == "ready":
+                            _write(path, f, _join(ts))
+                        else:
+                            if f == "head.safetensors" and m["q4"] and "out" not in ts:
+                                ts["out"] = ts["embed"]  # shared table: compress a copy for output
+                            _write(path, f, _pack(ts, m["q4"]))
                         print(f"\r  Compressing: {f.split('.')[0]}   ", end="", flush=True)
                         watch[0]("Compressing", 0, 0)
         print()
@@ -239,8 +313,8 @@ def prepare(name, say=print):
     say("  Checking...")
     out = {f: [os.path.getsize(os.path.join(path, f)), sha(os.path.join(path, f))]
            for f in sorted(os.listdir(path))
-           if f == "config.json" or f in EXTRA or f.startswith("layer-") and f.endswith(".safetensors")}
-    if len(out) != m["shape"]["L"] + 3:
+           if f == "config.json" or f in EXTRA or re.fullmatch(r"layer-\d+\.safetensors|experts-[\d-]+\.bin", f)}
+    if len(out) != m["shape"]["L"] * (1 + (len(_outputs("experts-", m)) if "experts" in m["shape"] else 0)) + 3:
         raise SystemExit("The model is incomplete. Run this again.")
     save_manifest(name, out)
     return path

@@ -8,10 +8,11 @@ usage: RAIDLLM_HOME=... [MODEL=...] python tests/takeover.py SCENARIO
   small    one helper has too little memory to lead: it must say so and never be chosen
   crash    only the computing half of a helper dies: it is started again and helps again
   short    without the main device the model no longer fits: the chat waits, and goes on when it returns
+  early    (OWN=1, an expert model) the main device leaves before the experts were copied: the answer goes on when it returns
   split    a helper loses its network for a while: it must not steal the chat for good
   cut      the main device loses its network for a while: the others go on, and it joins them again
 With NET=1 (Linux, as root, needs 'ip') every device gets its own network with its own
-address and Wi-Fi-like delay. split and cut need it."""
+address and Wi-Fi-like delay. split and cut need it. With OWN=1 the helpers start with empty disks."""
 import atexit, json, os, random, re, secrets, shutil, signal, subprocess, sys, tempfile, threading, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, ROOT)
 what, T0 = sys.argv[1], time.monotonic()
@@ -34,7 +35,9 @@ def cable(p, up): sh(f"ip link set {NS}n{min(p.core)}h {'up' if up else 'down'}"
 class Pc:
     def __init__(s, name, args, core):
         s.name, s.args, s.core, s.home, s.text = name, args, core, os.path.join(BASE, name), ""
-        os.makedirs(s.home); os.symlink(MODELS, s.home + "/models"); s.p = None
+        os.makedirs(s.home); s.p = None
+        if name == "Main" or not os.environ.get("OWN"): os.symlink(MODELS, s.home + "/models")
+        if os.path.exists(MINE := os.path.join(os.environ["RAIDLLM_HOME"], "catalog.json")): os.symlink(MINE, s.home + "/catalog.json")
         if NET: plug(min(core))
     def on(s):
         s.p = subprocess.Popen((["ip", "netns", "exec", f"{NS}n{min(s.core)}"] if NET else []) + [sys.executable, "-u", "-m", "raidllm"] + s.args, cwd=ROOT, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
@@ -59,7 +62,7 @@ def quiet(p):
     g, i = max((b[0] - a[0], i) for i, (a, b) in enumerate(zip(log, log[1:]))); return f"{g:.1f}s, between {log[i][1][-25:]!r} and {log[i + 1][1][:25]!r}"
 def step(x): print(f"{time.monotonic() - T0:5.1f}s {x}", flush=True)
 cluster = secrets.token_hex(8); pcs = {}; trusted = dict(cluster=cluster, devices={})
-pcs["Main"] = Pc("Main", ["start", "--port", str(PORT), "--wait", "3", "--model", MODEL, "--context", "2048"], {0})
+pcs["Main"] = Pc("Main", ["start", "--port", str(PORT), "--wait", "3", "--model", MODEL, "--context", os.environ.get("CTX", "2048")], {0})
 for i, n in enumerate(("Desk", "Lap")):
     id, key = secrets.token_hex(16), secrets.token_hex(32); trusted["devices"][id] = dict(name=n, key=key, since=0)
     pcs[n] = Pc(n, ["join", "--threads", "1"], {i + 1})
@@ -76,7 +79,7 @@ def leader(*c, sign="Ready after"):
 def answer(p): return re.search(r"in about 100 words\.\n\n(.*?)\n\n\[\d+ tokens", re.sub(r"\n+\[(?!\d+ tokens)[^\]]*\]\n*|\nThe chat has moved[^\n]*\n", "", p.text), re.S)
 try:
     for p in pcs.values(): p.on()
-    main.see("you> $", 90); desk.see("too little free memory" if what == "small" else "can now take over", 60); lap.see("can now take over", 60); os.environ.get("TIMES") and [print(p.name, t, repr(x[:110])) for p in pcs.values() for t, x in p.log]; step("three devices ready" + (", Desk says it cannot take over" if what == "small" else ", both others can take over"))
+    main.see("you> $", 90); desk.see("too little free memory" if what == "small" else "can now take over", 60); lap.see("can now take over", 60); os.environ.get("TIMES") and [print(p.name, t, repr(x[:110])) for p in pcs.values() for t, x in p.log]; os.environ.get("OWN") and what != "early" and main.see("Every expert is now on two computers", 90); step("three devices ready" + (", Desk says it cannot take over" if what == "small" else ", both others can take over"))
     main.type(Q if what != "quit" else "Hi"); time.sleep(.1); at = len(main.text)
     if what == "quit":
         main.see(r"\[\d+ tokens"); main.type("/quit"); desk.see("session was ended"); time.sleep(4); assert "taking over" not in desk.text + lap.text; step("ended on purpose: nobody took over"); raise SystemExit(0)
@@ -94,6 +97,9 @@ try:
     elif what == "short":
         main.sig(signal.SIGKILL); new, rest = leader(desk, lap, sign="Not enough memory left"); step(f"{new.name} has the chat and waits for memory"); time.sleep(3); assert "Ready after" not in new.text
         main.on(); main.see("has been looking after your session", 30); step("main device is back")
+    elif what == "early":
+        main.sig(signal.SIGKILL); new, rest = leader(desk, lap, sign="only on a computer that left"); step(f"{new.name} has the chat and says what is missing"); time.sleep(3)
+        main.on(); new.see("experts are here again", 60); step("main device is back with the missing experts")
     elif what == "here": lap.type("/here"); new, rest = leader(lap)[0], [desk]
     elif what == "sleep": main.sig(signal.SIGSTOP); new, rest = leader(desk, lap)
     else: main.sig(signal.SIGKILL); new, rest = leader(desk, lap)

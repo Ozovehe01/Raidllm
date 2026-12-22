@@ -11,9 +11,9 @@ Protection has two parts, like a database:
 """
 import hashlib, os, queue, secrets, shutil, tempfile, threading, time
 import psutil, torch
-from . import fetch, net
+from . import experts, fetch, net
 from .succession import Watchdog, knock, seek
-from .model import Config, Slice, Weights, best_dtype, is_q4, layer_file, valid_prefix, DT
+from .model import Config, Slice, Weights, best_dtype, dense_ram, is_q4, layer_file, valid_prefix, DT
 
 RUN = os.environ.get("RAIDLLM_RUN") or secrets.token_hex(8)   # tells a reconnect apart from a second copy
 BITE = 256 << 10            # mirror frames stay small so they never block a token
@@ -53,6 +53,10 @@ class Relay:
     def sent(self):
         return 0
 
+    @property
+    def closed(self):
+        return self.ses.head is None or self.ses.head.closed
+
     def send(self, msg, payload=None):
         self.ses.head.send(dict(t="relay", to=self.pid, m=msg), payload)
 
@@ -69,7 +73,7 @@ def stored():
     root, out = os.path.join(fetch.HOME, "models"), {}
     for m in os.listdir(root) if os.path.isdir(root) else ():
         if m in fetch.CATALOG:
-            out[m] = sum(e.stat().st_size for e in os.scandir(os.path.join(root, m)) if e.name.startswith("layer-"))
+            out[m] = sum(e.stat().st_size for e in os.scandir(os.path.join(root, m)) if e.name.startswith(("layer-", "experts-")))
     return out
 
 
@@ -92,7 +96,7 @@ class Session:
         self.inbox, self.done = queue.Queue(), threading.Event()
         self.epoch, self.gen, self.next, self.m, self.mid = -1, 0, None, None, 0
         self.targets, self.mirrors, self.peers, self.keys, self.pid = [], {}, {}, {}, None
-        self.busy, self.out, self.final = 0.0, None, None
+        self.busy, self.out, self.final, self.pool = 0.0, None, None, None
         os.makedirs(os.path.join(fetch.HOME, "tmp"), exist_ok=True)
         self.tmp = tempfile.mkdtemp(dir=os.path.join(fetch.HOME, "tmp"))
         self.lis = net.Listener(lambda i: self.keys.get(i), self.on_peer)
@@ -100,6 +104,8 @@ class Session:
     def hello(self):
         keep = dict(mid=self.mid, epoch=self.epoch, gen=self.gen, lo=self.m.lo, hi=self.m.hi) \
             if self.m is not None and self.epoch >= 0 else None
+        if keep and self.pool:
+            keep["experts"] = dict(self.pool.inventory(), room=self.room)
         return (dict(t="hello", role="worker", resume=keep, port=self.lis.port, ram=free_ram(), threads=torch.get_num_threads(),
                             disk=shutil.disk_usage(fetch.HOME).free, rate=speed(), run=RUN,
                             stored=stored()))
@@ -144,13 +150,15 @@ class Session:
             t["link"].close()
         if self.out:
             self.out.close()
+        if self.pool:
+            self.pool.close()
         self.mirrors = {}
         shutil.rmtree(self.tmp, ignore_errors=True)
 
     # ---- network threads: only what must not wait for compute
     def on_peer(self, conn, msg, buf):
         """Other devices may only pass work along, never give orders."""
-        if msg["t"] in ("fwd", "replay", "mirror"):
+        if msg["t"] in ("fwd", "replay", "mirror", "ask", "did", "pull", "piece"):
             self.on_msg(conn, msg, buf)
 
     def on_msg(self, conn, msg, buf):
@@ -171,6 +179,12 @@ class Session:
             if m is not None:
                 m.write(msg["p"], msg["n"], msg["tags"], buf)
                 self.head.send(dict(t="prog", key=msg["key"], upto=msg["p"] + msg["n"]))
+        elif t in ("ask", "did", "pull", "piece"):
+            if self.pool:
+                self.pool.on_msg(msg, buf)
+        elif conn is self.head and t == "experts":
+            if self.pool and msg["mid"] == self.mid:
+                self.pool.orders(msg)
         elif conn is self.head and t == "peers":
             self._peers({int(k): v for k, v in msg["peers"].items()})
         elif t == "welcome":
@@ -237,6 +251,9 @@ class Session:
         if self.out:
             self.out.close()
         self.targets, self.mirrors, self.m, self.epoch, self.out = [], {}, None, -1, None
+        if self.pool:
+            self.pool.close()
+            self.pool = None
         if not fetch.safe(self.model, msg["files"]):
             raise ValueError("unexpected file names")
         self.path, self.files = fetch.folder(self.model), msg["files"]
@@ -245,7 +262,7 @@ class Session:
         def have(f):
             p = os.path.join(self.path, f)
             return os.path.exists(p) and os.path.getsize(p) == self.files[f][0]
-        todo = [f for f in self.files if not have(f)]
+        todo = [f for f in fetch.must(self.files) if not have(f)]
         self.need, self.got, self.t0 = sum(self.files[f][0] for f in todo), 0, time.time()
         if self.need > shutil.disk_usage(self.path).free * 0.95:
             self.say(f"Not enough free disk space: this model needs {self.need / 1e9:.1f} GB.")
@@ -290,8 +307,10 @@ class Session:
 
     def do_bench(self, msg, buf):
         self.say("Measuring this device...")
-        dt, sec = best_dtype(self.path)
         cfg = Config(self.path)
+        if cfg.experts:
+            return self._ready_experts(cfg)
+        dt, sec = best_dtype(self.path)
         size = os.path.getsize(layer_file(self.path, 0)) * (2 if dt != DT and not is_q4(self.path) else 1)
         per = size + 2 * cfg.kvh * cfg.hd * self.ctx * (2 if dt == DT else 4)
         cap = int(min(cfg.L, usable(free_ram()) // per))
@@ -300,6 +319,24 @@ class Session:
         self.logtag = torch.full((self.ctx,), -1, dtype=torch.int32)
         self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap))
         self.say(f"Ready. Room for {cap} of {cfg.L} layers.")
+
+    def _ready_experts(self, cfg):
+        """Which layers and which experts we hold are two separate questions."""
+        from . import q4
+        q4.warm_experts()
+        per, free = dense_ram(cfg, self.ctx), usable(free_ram())
+        self.room = int(max(0, free - 2 * per))
+        store = experts.Store(self.path, cfg, budget=max(self.room, 1))
+        self.pool = experts.Shared(store, self.pid, self._route, lambda m: self.head.send(dict(m, mid=self.mid)), self.files,
+                                   lambda p: self.peers.get(p) is not None and self.peers[p].closed)
+        self.m = Slice(self.path, 0, 0, self.ctx, torch.float32, pool=self.pool)
+        self.log = torch.zeros(self.ctx, cfg.d, dtype=DT)
+        self.logtag = torch.full((self.ctx,), -1, dtype=torch.int32)
+        layer = per + cfg.experts * store.size
+        ms = 1.2e3 * fetch._params(fetch.CATALOG[self.model]) / speed()
+        self.head.send(dict(t="ready", mid=self.mid, ms=ms, cap=int(min(cfg.L, free // per)), size=store.size * experts.STRIPE,
+                            room=self.room, dense=per, fit=int(min(cfg.L, free // layer)), **self.pool.inventory()))
+        self.say(f"Ready. Room for {min(self.room // store.size, cfg.L * cfg.experts)} of {cfg.L * cfg.experts} experts.")
 
     # ---- compute thread
     def run(self):

@@ -6,7 +6,7 @@ only record what arrived.
 import hashlib, os, queue, secrets, threading, time
 from collections import deque
 from itertools import permutations
-from . import fetch, net
+from . import experts, fetch, net
 from .succession import spare
 from .model import Drafter, Ends, choose
 
@@ -54,6 +54,15 @@ class Dev:
         self.links, self.progress, self.failed, self.direct = set(), None, None, True
         self.seen, self.gap, self.gone = time.monotonic(), 0.0, False
         self.keep_log, self.last = False, {}
+        self.room = self.dense = self.size = 0            # experts: bytes for them, per layer without them, per stripe
+        self.fit, self.ram, self.disk, self.told = None, set(), set(), None
+
+    def experts(self, m):
+        """What it says it holds of an expert model."""
+        self.ram, self.disk = {tuple(k) for k in m.get("ram", ())}, {tuple(k) for k in m.get("disk", ())}
+        for k in ("room", "dense", "size", "fit"):
+            if k in m:
+                setattr(self, k, m[k])
 
     def heard(self):
         now = time.monotonic()
@@ -66,8 +75,10 @@ class Dev:
 
 
 def cost(n, d):
-    """Seconds-like cost of n layers on d; impossible beyond its memory."""
-    return n * d.ms if n <= d.cap else 1e9 + n
+    """Seconds-like cost of n layers on d; impossible beyond its memory. Experts
+    that do not fit next to their layer have to be asked for elsewhere."""
+    fit = getattr(d, "fit", None)
+    return (n + (max(0, n - fit) / 2 if fit is not None else 0)) * d.ms if n <= d.cap else 1e9 + n
 
 
 def plan(devs, L):
@@ -79,6 +90,39 @@ def plan(devs, L):
     for _ in range(L):
         d = min((d for d in devs if n[d.id] < d.cap), key=lambda d: (n[d.id] + 1) * d.ms)
         n[d.id] += 1
+    out, at = [], 0
+    for d in devs:
+        if n[d.id]:
+            out.append((d, at, at + n[d.id]))
+            at += n[d.id]
+    return out
+
+
+def split(devs, L):
+    """plan(), or for an expert model: whole layers if they fit somewhere; if not,
+    layers go where the memory is, and experts wherever there is room."""
+    devs = [d for d in devs if d.cap > 0]
+    if not devs or devs[0].fit is None:
+        return plan(devs, L)
+    if sum(d.fit for d in devs) >= L:
+        whole = [_As(d, 0, 0) for d in devs]
+        for w, d in zip(whole, devs):
+            w.cap, w.dev = d.fit, d
+        return [(w.dev, lo, hi) for w, lo, hi in plan(whole, L)]
+    per = sum(1 for k in devs[0].every if k[0] == 0) * devs[0].size + devs[0].dense
+    have = sum(d.room for d in devs)
+    if have < L * per / 2:                    # with less than half in RAM, disks would be the bottleneck
+        raise NoRoom
+    want = {d.id: min(d.cap, L * d.room / have) for d in devs}
+    for d in devs:                            # not worth a stop on the way: experts only
+        if want[d.id] < min(1, L / len(devs) / 2):
+            want[d.id] = -L
+    n = {i: int(max(w, 0)) for i, w in want.items()}
+    while sum(n.values()) < L:
+        can = [d for d in devs if n[d.id] < d.cap]
+        if not can:
+            raise NoRoom
+        n[max(can, key=lambda d: want[d.id] - n[d.id]).id] += 1
     out, at = [], 0
     for d in devs:
         if n[d.id]:
@@ -108,6 +152,7 @@ class _As:
 
     def __init__(self, d, lo, hi):
         self.id, self.lo, self.hi, self.n, self.ms, self.cap = d.id, lo, hi, hi - lo, d.ms, d.cap
+        self.fit = getattr(d, "fit", None)
 
 
 def weak(layout, main=None):
@@ -167,6 +212,9 @@ class Head:
         self.T, self.ctag, self.flight = [], [], deque()
         self.exposed, self.calm = [], -1
         self.watch, self.version, self.redo = {}, 0, False
+        self.every, self.short, self.safety = [], 0, None
+        self.wish = None                      # (newcomer, lo, hi) while it collects its experts
+        self.stirred, self.tended = False, 0.0            # who holds which experts may need a new look
         self.turn = dict(state="new")         # what the person is waiting for
         self.expect, self.names = {}, {}
         self.halt, self.reading, self.tick = False, None, lambda: None
@@ -229,7 +277,8 @@ class Head:
             if full:
                 m.update(epoch=self.epoch, mid=self.mid, model=self.model, ctx=self.ctx, nid=self.nid,
                          layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms,
-                                      keep_log=d.keep_log, addr=d.addr) for d in self.devs])
+                                      keep_log=d.keep_log, addr=d.addr, room=d.room, dense=d.dense, size=d.size,
+                                      fit=d.fit) for d in self.devs])
             w.conn.send(m)
             w.T, w.C, w.sent = self.T[:], self.ctag[:], now
 
@@ -246,6 +295,7 @@ class Head:
         self.current = self._describe()
         self.open()                           # the others arrive while we load
         self.ends = Ends(self.target)
+        self._know_experts()
         self.drafter = Drafter(fetch.folder(entry["guesser"]), self.ctx)
         want = {x["id"] for x in rep["layout"] if x["uid"] != gone}
         while want - set(self.known) and time.monotonic() - t0 < 4:
@@ -259,6 +309,8 @@ class Head:
                 d.lo, d.hi, d.cap, d.ms, d.gone = x["lo"], x["hi"], x["cap"], x["ms"], True
             else:
                 k = d.kept
+                d.experts({**x, **k.get("experts", {})})
+                d.every = self.every
                 same = same and (k["epoch"], k["lo"], k["hi"]) == (self.epoch, d.lo, d.hi)
                 self.gen, self.top = max(self.gen, k["gen"]), max(getattr(self, "top", 0), k["epoch"])
             devs.append(d)
@@ -293,12 +345,17 @@ class Head:
                     guesser=fetch.CATALOG[self.model]["guesser"],
                     gfiles=fetch.manifest(fetch.CATALOG[self.model]["guesser"]))
 
+    def _know_experts(self):
+        c = self.ends.cfg
+        self.every, self.short = [(l, s) for l in range(c.L) for s in range(experts.stripes(c.experts))], 0
+        self.safety = None
+
     # ---- choosing a model
     def use(self, model):
         """Switch every device to a model that is already prepared here."""
         with self.lock:
             self.current = None               # newcomers wait until we are set
-        self.devs, self.spares, self.joining, self.suspect = [], [], None, None
+        self.devs, self.spares, self.joining, self.suspect, self.wish = [], [], None, None, None
         self.T, self.ctag, self.turn = [], [], dict(state="new")
         self.flight.clear()
         self.epoch += 1
@@ -306,6 +363,7 @@ class Head:
         entry, self.target = fetch.CATALOG[model], fetch.folder(model)
         self.model, self.eos = model, entry["end"]
         self.ends = Ends(self.target)
+        self._know_experts()
         self.drafter = Drafter(fetch.folder(entry["guesser"]), self.ctx)
         with self.lock:
             self.mid += 1
@@ -321,6 +379,7 @@ class Head:
 
     def _offer(self, d):
         d.lo = d.hi = d.cap = 0
+        d.fit, d.ram, d.disk, d.told = None, set(), set(), None
         d.failed, d.progress = None, None
         d.conn.send(dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx,
                          files=fetch.layers_only(self.current["files"])))
@@ -434,6 +493,10 @@ class Head:
             self.acks.put(msg)
         elif t == "prog":
             d.last["prog:" + msg["key"]] = msg["upto"]
+        elif t in ("held", "missing") and self.current and msg["mid"] == self.mid:
+            if t == "held":
+                d.experts(msg)
+            self.stirred = True
         elif t == "relay":
             to = self.known.get(msg["to"])
             if to:
@@ -450,6 +513,8 @@ class Head:
                 if self.current and msg["mid"] == self.current["mid"]:
                     if t == "ready":
                         d.ms, d.cap = max(msg["ms"], 0.01), msg["cap"]
+                        d.experts(msg)
+                        d.every = self.every
                     if not d.cap:
                         d.failed = msg.get("why", "not enough free memory for even one layer")
                     self.arrivals.put(d)
@@ -508,6 +573,8 @@ class Head:
         # notice; if both ends are still alive after the grace period, reroute.
         if self.suspect and time.monotonic() - self.suspect > 1.5 * self.timeout:
             raise Dead
+        if self.stirred:
+            self._tend()
 
     def _wait(self, tag, ids, timeout=300):
         """Collect one ack per id, noticing if someone dies meanwhile."""
@@ -545,9 +612,77 @@ class Head:
             d.conn.send(dict(t="config", epoch=self.epoch, gen=self.gen, lo=d.lo, hi=d.hi,
                              next=nxt, commit=self.ctag[:n], keep_log=d.keep_log))
             d.keep_log = True
+        self._tend(True)
         for i, a in self._wait("config", [d.id for d in self.devs]).items():
             self.known[i].direct = a["direct"]
         self.suspect = None
+
+    def _tend(self, now=False):
+        """Experts: tell everyone what to hold, what to keep on disk, and who has what.
+        They remember nothing, so this changes while words are on their way."""
+        if not self.every or not self.devs or (not now and time.monotonic() - self.tended < 0.25):
+            return
+        self.stirred, self.tended = False, time.monotonic()
+        live = [d for d in self.devs + self.spares if not self.is_dead(d) and d.cap]
+        if not live:
+            return
+        homes, heir = {}, {}
+        if self.wish and self.is_dead(self.wish[0]):
+            self.wish = None
+        for i, d in enumerate(self.devs):
+            homes.update({l: d.id for l in range(d.lo, d.hi)})
+            for h, a, b in heirs(self.devs, i):
+                heir.update({l: h.id for l in range(a, b)})
+        if self.wish:
+            heir.update({l: self.wish[0].id for l in range(*self.wish[1:])})
+        L, ids = self.ends.cfg.L, {d.id for d in live}
+        if len(homes) < L or not set(homes.values()) <= ids:
+            self.stirred = True
+            return                            # in the middle of a repair, which ends with a call to us
+        ram, disk = {d.id: d.ram for d in live}, {d.id: d.disk for d in live}
+        hold, keep, self.short = experts.share(homes, {d.id: d.room - d.n * d.dense for d in live}, live[0].size, L,
+                                               len(self.every) // L, ram, disk, {l: heir.get(l) for l in range(L)})
+        where = [{f"{l}-{s}": ids for l, s in self.every if (ids := [i for i in x if (l, s) in x[i]])} for x in (ram, disk)]
+        for d in live:
+            m = dict(t="experts", mid=self.mid, hold=hold[d.id], keep=keep[d.id], ram=where[0], disk=where[1])
+            if m != d.told:
+                d.conn.send(m)
+                d.told = m
+
+        self._safety(live)
+
+    def _safety(self, live):
+        """Tell people the moment it changes whether the experts survive a loss."""
+        n = [sum(k in d.disk for d in live) for k in self.every]
+        gone = n.count(0) / len(n)
+        state = "hole" if gone else "twice" if min(n) > 1 else "once"
+        if state == self.safety:
+            return
+        if state == "hole":
+            self.say(f"{gone:.0%} of the experts were only on a computer that left. The answer goes on as soon as it is back.")
+        elif state == "twice":
+            self.say("Every expert is now on two computers: any one of them can leave.")
+        elif self.safety == "hole":
+            self.say("All experts are here again.")
+        self.safety = state
+
+    def alone(self):
+        """Devices that have experts nobody else has yet, and how many of all experts are safe."""
+        live = [d for d in self.devs + self.spares if not self.is_dead(d)]
+        once = [[d for d in live if k in d.disk] for k in self.every]
+        return {h[0].name: h[0] for h in once if len(h) == 1}, sum(len(h) > 1 for h in once) / max(len(once), 1)
+
+    @property
+    def copies(self):
+        """How safe the experts are: (computers that have the rarest one, average number that have one in RAM)."""
+        live = [d for d in self.devs + self.spares if not d.gone]
+        return (min(sum(k in d.disk for d in live) for k in self.every),
+                sum(k in d.ram for k in self.every for d in live) / len(self.every)) if self.every else (0, 0)
+
+    def settled(self):
+        """Is every expert where it should be?"""
+        return all(set(d.told["hold"]) <= d.ram and set(d.told["keep"]) <= d.disk
+                   for d in self.devs + self.spares if d.told and not d.gone)
 
     def _protect(self):
         """Stream each device's KV to exactly the devices that would adopt it."""
@@ -586,8 +721,10 @@ class Head:
             if not self.is_dead(d) and d.cap and d not in self.spares:
                 self.spares.append(d)
                 self._share_peers()
+                self.stirred = True
         for d in [d for d in self.spares if self.is_dead(d)]:
             self.spares.remove(d)
+            self.stirred = True
         for d in list(self.known.values()):   # gone before taking part
             if self.is_dead(d) and d not in self.devs and not (self.joining and self.joining["d"] is d):
                 self._retire(d)
@@ -599,7 +736,7 @@ class Head:
             self._collect()
             pool = [d for d in self.devs + self.spares if not self.is_dead(d)]
             try:
-                p = arrange(plan(pool, self.ends.cfg.L), self._main())
+                p = arrange(split(pool, self.ends.cfg.L), self._main())
                 break
             except NoRoom:
                 if not told:
@@ -611,6 +748,7 @@ class Head:
                 time.sleep(0.1)
         self.devs = [d for d, _, _ in p]
         self.spares = [d for d in pool if d not in self.devs]
+        self.wish = None
         for d, lo, hi in p:
             d.lo, d.hi, d.keep_log = lo, hi, False
         self.epoch += 1
@@ -709,7 +847,7 @@ class Head:
         now = max(cost(d.n, d) for d in self.devs)
         edges = {d.lo for d in self.devs} | {L}
         for lo in range(L):
-            for hi in range(lo + 1, min(L, lo + new.cap) + 1):
+            for hi in range(lo + 1, min(L, lo + (new.cap if new.fit is None else min(new.cap, new.fit))) + 1):
                 if not any(lo <= e <= hi for e in edges):
                     continue                  # would cut one device in two
                 left = [d.n - max(0, min(hi, d.hi) - max(lo, d.lo)) for d in self.devs]
@@ -748,6 +886,16 @@ class Head:
             get, give, lo, hi = (a, b, a.hi, m) if m > a.hi else (b, a, m, b.lo)
             return get, give, lo, hi
 
+    def _stocked(self, d, lo, hi):
+        """A newcomer first collects the experts of its future layers, while everyone
+        keeps working. True once it has them."""
+        if not self.every:
+            return True
+        if self.wish is None:
+            self.wish = d, lo, hi
+            self._tend(True)
+        return bool(d.told) and {tuple(k) for k in d.told["hold"]} <= d.ram
+
     def _prepare(self, d, lo, hi, parts, **kw):
         """Have d load layers and collect their memory while everyone keeps working."""
         parts = [(f"join{d.id}-{self.epoch}-{a}-{b}", a, b, s) for a, b, s in parts]
@@ -768,13 +916,16 @@ class Head:
             self._protect()
         if self.joining is None:
             for d in self.spares:
-                if d.cap and not getattr(d, "resting", None) == self.epoch:
-                    where = self._placement(d)
+                if d.cap and not getattr(d, "resting", None) == self.epoch and (self.wish is None or self.wish[0] is d):
+                    where = self.wish[1:] if self.wish else self._placement(d)
                     if where is None:
                         d.resting = self.epoch
                         continue
-                    self.spares.remove(d)
                     lo, hi = where
+                    if not self._stocked(d, lo, hi):
+                        return
+                    self.wish = None
+                    self.spares.remove(d)
                     self._prepare(d, lo, hi, [(max(lo, s.lo), min(hi, s.hi), s) for s in self.devs
                                               if max(lo, s.lo) < min(hi, s.hi)], new=True)
                     return
@@ -848,7 +999,7 @@ class Head:
     def begin(self):
         """First split, over everyone who has joined so far. May raise NoRoom."""
         self._collect()
-        plan(self.spares, self.ends.cfg.L)
+        split(self.spares, self.ends.cfg.L)
         ids, end = {d.id for d in self.spares}, time.monotonic() + 3
         while time.monotonic() < end and any(ids - d.links - {d.id} for d in self.spares):
             time.sleep(0.02)                  # let direct connections form first

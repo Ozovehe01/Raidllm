@@ -17,7 +17,8 @@ MODELS, BASE = os.path.join(os.environ["RAIDLLM_HOME"], "models"), tempfile.mkdt
 def home(name):
     d = os.path.join(BASE, name)
     if not os.path.isdir(d):
-        os.makedirs(d); os.symlink(MODELS, os.path.join(d, "models"))
+        os.makedirs(d); os.symlink(MODELS, os.path.join(d, "models")); mine = os.path.join(MODELS, "..", "catalog.json")
+        if os.path.exists(mine): os.symlink(mine, os.path.join(d, "catalog.json"))
     return d
 os.environ.update(RAIDLLM_HOME=home("main"), RAIDLLM_FIND_PORT=str(FIND), **({"RAIDLLM_NO_DIRECT": "1"} if what == "relay" else {}))
 os.sched_setaffinity(0, {0})
