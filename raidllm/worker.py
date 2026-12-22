@@ -12,7 +12,7 @@ Protection has two parts, like a database:
 import hashlib, os, queue, secrets, shutil, tempfile, threading, time
 from itertools import groupby
 import psutil, torch
-from . import experts, fetch, net
+from . import cards, experts, fetch, net
 from .succession import Watchdog, knock, seek
 from .model import Config, Slice, Weights, best_dtype, block, dense_ram, is_q4, layer_file, valid_prefix, DT
 
@@ -114,12 +114,13 @@ class Session:
 
     def hello(self):
         keep = dict(mid=self.mid, epoch=self.epoch, gen=self.gen, lo=self.m.lo, hi=self.m.hi) \
-            if self.m is not None and self.epoch >= 0 else None
+            if self.m is not None and (self.epoch >= 0 or not self.pool) else None        # also when it only keeps copies
         if keep and self.pool:
             keep["experts"] = dict(self.pool.inventory(), room=self.room)
+        card = cards.find()
         return (dict(t="hello", role="worker", resume=keep, port=self.lis.port, ram=free_ram(), threads=torch.get_num_threads(),
                             disk=shutil.disk_usage(fetch.HOME).free, rate=speed(), run=RUN,
-                            stored=stored()))
+                            stored=stored(), card=card.about() if card else None))
 
     def connect(self, cand):
         return knock(self.me, cand, self.hello(), self.on_msg, self._closed, 3) not in (None, "notyet")
@@ -300,6 +301,7 @@ class Session:
         self.m.resize(self.size)
         self.log = torch.zeros(self.size, self.m.cfg.d, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
+        self.m.fast = self._on_card()
         if self.pool:                         # what this frees is for experts
             per = dense_ram(self.m.cfg, self.size)
             self.room = int(max(0, self.free - 2 * per))
@@ -345,11 +347,25 @@ class Session:
         size = os.path.getsize(layer_file(self.path, 0)) * (2 if dt != DT and not is_q4(self.path) else 1)
         per = size + 2 * cfg.kvh * cfg.hd * self.size * (2 if dt == DT else 4)
         cap = int(min(cfg.L, usable(free_ram()) // per))
-        self.m = Slice(self.path, 0, 0, self.ctx, dt, lanes=self.lanes)
+        card, csec = cards.trial(self.path, sec)
+        self.m = Slice(self.path, 0, 0, self.ctx, dt, lanes=self.lanes, card=card)
+        self.lent = card.free() if card else 0
+        self.m.fast = fast = min(cfg.L, self._on_card())
+        if fast:
+            cap = min(cfg.L, cap if card.shared else cap + fast)
+            fast = min(fast, cap)
         self.log = torch.zeros(self.size, cfg.d, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
-        self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap))
-        self.say(f"Ready. Room for {cap} of {cfg.L} layers.")
+        self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap, fast=fast, fms=csec * 1000))
+        self.say(f"Ready. Room for {cap} of {cfg.L} layers" + (f", {fast} of them on the graphics card ({card.name})." if fast else "."))
+
+    def _on_card(self):
+        """How many layers fit on the graphics card, each with its memory."""
+        if not self.m.card:
+            return 0
+        cfg = self.m.cfg
+        weights = os.path.getsize(layer_file(self.path, 0)) * 1.12      # its form is a little larger
+        return int(self.lent // (weights + 2 * cfg.kvh * cfg.hd * self.size * 2))
 
     def _ready_experts(self, cfg):
         """Which layers and which experts we hold are two separate questions."""
@@ -442,7 +458,7 @@ class Session:
                 i = min(due, key=lambda i: tg["want"][i] - tg["upto"][i])       # almost safe first
                 p = tg["upto"][i]
                 n = min(max(1, BITE // per), tg["want"][i] - p)
-                kv = torch.stack([self.m.kv[j][:, :, p:p + n] for j in range(tg["lo"], tg["hi"])])
+                kv = self.m.peek(range(tg["lo"], tg["hi"]), p, n)
                 tg["link"].send(dict(t="mirror", key=tg["key"], p=p, n=n,
                                      tags=self.m.tags[p:p + n].tolist()), kv)
                 tg["upto"][i] = p + n
@@ -461,7 +477,18 @@ class Session:
         threading.Thread(target=go, daemon=True).start()
 
     # ---- topology changes
+    def do_rest(self, msg, buf):
+        """No layers for us at the moment. We may still keep copies for others."""
+        if self.m.w or self.m.kv:
+            self._unmirror()
+            self.m.drop(set(self.m.w) | set(self.m.kv))
+        self.m.lo = self.m.hi = 0
+        self.epoch, self.mirrors = -1, {}
+
     def do_mirror_in(self, msg, buf):
+        now = msg["key"].split("-")[0]
+        if now[0] == "e":                     # copies from before the last change are of no use
+            self.mirrors = {k: m for k, m in self.mirrors.items() if k[0] != "e" or k.split("-")[0] == now}
         self.mirrors[msg["key"]] = Mirror(os.path.join(self.tmp, msg["key"]),
                                           range(msg["lo"], msg["hi"]), self.m.cfg, self.size)
         self.ack(msg["key"])
@@ -508,7 +535,7 @@ class Session:
             if m is not None and m.layers == list(range(lo, hi)):
                 have[i] = n = valid_prefix(m.tags[at:], commit)
                 for j, l in enumerate(m.layers):
-                    self.m.kv[l][:, :, at:at + n] = m.t[j, :, :, at:at + n].to(self.m.dt)
+                    self.m.kv[l][:, :, at:at + n] = m.t[j, :, :, at:at + n]
         self.ack("adopt", have=have, load=t1 - t0, copy=time.perf_counter() - t1)
 
     def do_replay(self, msg, buf):
@@ -538,6 +565,7 @@ class Session:
         old, new = set(self.m.w) | set(self.m.kv), set(range(msg["lo"], msg["hi"]))
         self.m.drop(old - new)
         self.m.load(sorted(new))
+        self.m.settle()
         self.m.lo, self.m.hi = msg["lo"], msg["hi"]
         self.epoch, self.gen, self.gens = msg["epoch"], msg["gen"], [max(g, msg["gen"]) for g in self.gens]
         for at, commit in self._commit(msg).values():

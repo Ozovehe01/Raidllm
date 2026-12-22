@@ -321,7 +321,7 @@ def follow(node, find, remember, to=None):
                 sb.conn.send(dict(t="lead"))
             elif word == "/devices" and sb.rep:
                 for x in sb.rep["layout"]:
-                    say(f"  {x['name']}: layers {x['lo'] + 1}-{x['hi']}")
+                    say(f"  {x['name']}: " + (f"layers {x['lo'] + 1}-{x['hi']}" if x["hi"] else "standing by"))
             elif word:
                 say("Ask on the page of this computer. Commands here: /here  /devices  /quit")
             time.sleep(0.02)
@@ -648,7 +648,8 @@ def lead(node, h, role=None):
         elif word in ("/many", "/one"):
             many(word == "/many")
             say("Everyone gets answers at the same time now." if h.many else "One person after the other now. Everyone else waits for their turn.")
-        elif word == "/quit":
+        elif word in ("/quit", "/end"):
+            o.end = word == "/end"
             raise EOFError
         else:
             return False
@@ -774,7 +775,7 @@ def lead(node, h, role=None):
                 h.use(model, choose.lanes(model, [(d.info, h.is_local(d)) for d in here()], h.ctx) if h.many else 1)
                 if ready_all():
                     show(h)
-                    say("\nType a message. Commands: /model  /devices  /new  /code  /remove NAME  /one  /many  /quit")
+                    say("\nType a message. Commands: /model  /devices  /new  /code  /remove NAME  /one  /many  /quit  /end")
                     return tokenizer(model)
 
     try:
@@ -836,7 +837,7 @@ def lead(node, h, role=None):
                 elif line.strip() == "/model":
                     raise Switch
                 elif line.strip().startswith("/"):
-                    say("Commands: /model  /devices  /new  /code  /remove NAME  /one  /many  /quit")
+                    say("Commands: /model  /devices  /new  /code  /remove NAME  /one  /many  /quit  /end")
                 else:
                     typed, aid = typed if typed in node.chats.d else secrets.token_hex(8), secrets.token_hex(8)
                     mine[aid] = [typed, 0]
@@ -853,8 +854,15 @@ def lead(node, h, role=None):
         say(f"\nThe lead has moved to {to['name']}. This computer keeps helping.")
         h.step_down(to)
         return dict(to=to)
-    except EOFError:
-        h.close()
+    except (EOFError, KeyboardInterrupt) as e:
+        heir = None if getattr(o, "end", False) else next(iter(h._ranked()), None)
+        if heir:                              # we leave, the others go on
+            say(f"\n{heir.name} leads from now on. (/end would have stopped it for everyone.)")
+            h.step_down(dict(uid=heir.uid, name=heir.name, addr=heir.addr))
+        else:
+            h.close()
+        if isinstance(e, KeyboardInterrupt):
+            raise
     except BaseException:
         h.close()
         raise
@@ -947,9 +955,10 @@ class Screen:
         devs = h.devs if model else []
 
         def one(d):
-            hs = heirs(devs, devs.index(d)) if d in devs else []
+            hs = heirs(devs, devs.index(d), h.spares) if d in devs else []
             return dict(uid=d.uid, name=h.names.get(d.uid) or (h.door.name if h.is_local(d) else d.name), lead=h.is_local(d),
-                        lo=d.lo, hi=d.hi, cap=d.cap if d.fit is None else min(d.cap, d.fit), experts=round(len(d.ram) / len(h.every), 2) if h.every else None, ram=d.info.get("ram"), direct=d.direct, able=d.uid in able,
+                        lo=d.lo, hi=d.hi, cap=d.cap if d.fit is None else min(d.cap, d.fit), experts=round(len(d.ram) / len(h.every), 2) if h.every else None, ram=d.info.get("ram"), direct=d.direct,
+                        card=(d.info.get("card") or {}).get("name"), fast=min(d.n, d.fast), able=d.uid in able,
                         failed=d.failed or None, got=round(d.progress, 2) if d.progress is not None and not d.cap else None,
                         heirs=[[x.uid, a, b] for x, a, b in hs] if fits(hs) else [])
         return dict(phase="memory" if time.monotonic() - st["short"] < 0.6 else st["phase"], work=st["work"], problem=st["problem"],
@@ -963,9 +972,11 @@ class Screen:
 def show(h):
     say("Devices, in order:")
     for d in h.devs:
-        say(f"  {d.name}: layers {d.lo + 1}-{d.hi}, sends {'direct' if d.direct else 'relayed through this device'}")
+        n = min(d.n, d.fast)
+        card = f"{'all' if n == d.n else n} on its graphics card, " if n else ""
+        say(f"  {d.name}: layers {d.lo + 1}-{d.hi}, {card}sends {'direct' if d.direct else 'relayed through this device'}")
     for d in h.spares:
-        say(f"  {d.name}: " + (f"holds {len(d.ram)} of {len(h.every)} groups of experts" if d.ram else "standing by"))
+        say(f"  {d.name}: " + (f"holds {len(d.ram)} of {len(h.every)} groups of experts" if d.ram else "keeps a copy, ready to step in" if d in getattr(h, "standing", ()) else "standing by"))
     for d in list(h.known.values()):
         if not d.cap and not d.failed and not h.is_dead(d):
             say(f"  {d.name}: receiving the model, {100 * (d.progress or 0):.0f}% done")

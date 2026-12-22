@@ -5,7 +5,9 @@ Someone at Desk asks a question on their page. While the answer is written:
   chain    the main device and then its replacement are killed during one answer
   here     the lead is moved to another device, on request
   sleep    the main device is suspended, replaced, and wakes up
-  quit     the main device ends the session on purpose: nobody takes over
+  quit     the main device leaves on purpose: another goes on with the answer
+  card     the main device has the only graphics card (a pretended one) and does most of the work; it is killed
+  over     the main device ends the session for everyone: nobody takes over
   small    one helper has too little memory to lead: it must say so and never be chosen
   crash    only the computing half of a helper dies: it is started again and helps again
   short    without the main device the model no longer fits: the answer waits, and goes on when it returns
@@ -39,7 +41,7 @@ cluster = secrets.token_hex(8); pcs = {}; trusted = dict(cluster=cluster, device
 def add(i, name, args):
     ram = {"small": "0.5" if name == "Desk" else "6", "short": "2.0", "chain": "4.5" if name == "Desk" else "5.5", "split": "4.5"}.get(what, os.environ.get("RAM", "3"))
     if NET: plug(i)
-    pcs[name] = Pc(name, args, {i}, BASE, ns=f"{NS}n{i}" if NET else None, models=None if os.environ.get("OWN") and i else MODELS, RAIDLLM_FIND_PORT=str(FIND), RAIDLLM_PAGE_PORT=str(PORT + 100), RAIDLLM_LAT_MS="2" if NET else "0", **({} if ram == "0" else {"RAIDLLM_RAM_GB": ram}), **({"RAIDLLM_MBPS": "250"} if what == "early" else {}))
+    pcs[name] = Pc(name, args, {i}, BASE, ns=f"{NS}n{i}" if NET else None, models=None if os.environ.get("OWN") and i else MODELS, RAIDLLM_FIND_PORT=str(FIND), RAIDLLM_PAGE_PORT=str(PORT + 100), RAIDLLM_LAT_MS="2" if NET else "0", **({} if ram == "0" else {"RAIDLLM_RAM_GB": ram}), **({"RAIDLLM_MBPS": "250"} if what == "early" else {}), RAIDLLM_GPU="pretend:4" if what == "card" and name == "Main" else "off")
 add(0, "Main", ["start", "--port", str(PORT), "--wait", "3", "--model", MODEL, "--context", os.environ.get("CTX", "2048")])
 for i, n in enumerate(("Desk", "Lap")):
     id, key = ("f0"[i]) + secrets.token_hex(16)[1:], secrets.token_hex(32); trusted["devices"][id] = dict(name=n, key=key, since=0)      # with equal room the lower one leads next: Lap
@@ -58,9 +60,9 @@ try:
     for p in pcs.values(): p.on()
     for p in pcs.values(): p.open()
     main.see("you> $", 90); desk.see("too little free memory" if what == "small" else "can now take over", 60); lap.see("can now take over", 60); os.environ.get("OWN") and what != "early" and main.see("Every expert is now on two computers", 90); step("three devices ready" + (", Desk says it cannot take over" if what == "small" else "")); desk.until(lambda: desk.view.get("phase") == "chat")
-    cid, nid = desk.send(Q if what != "quit" else "Hi")
-    if what == "quit":
-        desk.done(cid, nid); main.type("/quit"); desk.see("session was ended"); time.sleep(4); assert "taking over" not in desk.text + lap.text; step("ended on purpose: nobody took over"); raise SystemExit(0)
+    cid, nid = desk.send(Q if what != "over" else "Hi")
+    if what == "over":
+        desk.done(cid, nid); main.type("/end"); desk.see("session was ended"); time.sleep(4); assert "taking over" not in desk.text + lap.text; step("ended on purpose: nobody took over"); raise SystemExit(0)
     said = desk.words(nid, 25); t = time.monotonic()
     if what == "split":
         cable(lap, False); leader(lap); step("helper cut off, thinks it must lead: " + lap.see(r"Ready after[^\n]*").group())
@@ -78,9 +80,11 @@ try:
         main.sig(signal.SIGKILL); new, rest = leader(desk, lap, sign="only on a computer that left"); step(f"{new.name} leads and says what is missing"); time.sleep(3)
         main.on(); new.see("experts are here again", 60); step("main device is back with the missing experts")
     elif what == "here": lap.type("/here"); new, rest = leader(lap)[0], [desk]
+    elif what == "quit": main.type("/quit"); new, rest = leader(desk, lap); main.see("leads from now on"); main.p.wait(20); assert main.p.returncode == 0; step("the main device is gone, politely")
     elif what == "sleep": main.sig(signal.SIGSTOP); new, rest = leader(desk, lap)
     else: main.sig(signal.SIGKILL); new, rest = leader(desk, lap)
     if what not in ("split", "crash"): step(f"{new.name} is main, {time.monotonic() - t:.1f}s after the event: " + new.see(r"Ready after[^\n]*").group())
+    if what == "card": assert int(re.search(r"(\d+) of \d+ tokens of memory kept", new.text)[1]) > 40, "the copies were not used"
     if what == "chain":
         assert new is lap; said = desk.words(nid, len(desk.live[nid].split()) + 25); step(f"longest silence so far {desk.gap(nid):.1f}s"); t = time.monotonic(); new.sig(signal.SIGKILL); new, rest = leader(rest[0])
         step(f"{new.name} is main, {time.monotonic() - t:.1f}s after the second loss: " + new.see(r"Ready after[^\n]*").group())
@@ -96,7 +100,7 @@ try:
         main.type("/here"); main.see("Ready after.*tokens of memory kept", 40); step("and leads again: " + main.see(r"Ready after[^\n]*").group()); new.see("lead has moved"); desk.until(lambda: desk.mine.get("away") is False)
         new = main
     c2, x = desk.send("What did I ask you to describe? One sentence.", cid, nid); m = desk.done(c2, x, *ENDS); assert TINY or "market" in m["text"], m["text"]; step(f"next question: {m['text'][-80:]!r}, {m['stats']['reused']} of {m['stats']['read']} tokens still in memory"); assert TINY or what in ("short", "early", "split") or m["stats"]["reused"] > 100, "memory was lost"
-    c3, y = desk.send(Q); w = desk.done(c3, y, *ENDS, t=170)["text"]; assert w == n["text"], "without the loss it would have said: " + w; step("word for word what it says when nothing happens")
+    c3, y = desk.send(Q); w = desk.done(c3, y, *ENDS, t=170)["text"]; assert w == n["text"] or what == "card", "without the loss it would have said: " + w; step("word for word what it says when nothing happens" if w == n["text"] else "a card rounds a little differently than a processor, so without it the answer goes: ..." + repr(w[-70:]))
     a = len(new.text); new.type("What is the capital of Nigeria? One sentence."); m = new.see(r"(.*?)\[\d+ tokens", 90, after=a); step("typed in its window: " + repr(m.group(1).strip()[-80:])); assert TINY or "Abuja" in m.group(1); crashed(pcs)
     step("PASSED")
 except (SystemExit, AssertionError) as e:

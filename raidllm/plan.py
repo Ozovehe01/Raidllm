@@ -192,8 +192,12 @@ def show(name, group, chats, ctx, net, say=print):
     if j["fits"]:
         if j["safe"]:
             say("  Any one laptop may leave: the others have room for its part.")
-        share = (j["need"] + m["lookup"]) / n
-        say(f"  On each disk      about {gb(share * (2 if j['safe'] else 1))}" + (", its own part and a copy of another" if j["safe"] else ""))
+        if m["experts"] or not m["runs"]:
+            share = (j["need"] + m["lookup"]) / n
+            say(f"  On each disk      about {gb(share * (2 if j['safe'] else 1))}" + (", its own part and a copy of another" if j["safe"] else ""))
+        else:                                 # so that anybody can take over any layer
+            c = fetch.CATALOG[name]
+            say(f"  On each disk      {gb(fetch.share_size(c) + fetch.lead_size(c))}, the whole model")
         if m["lookup"]:
             say(f"                    ({gb(m['lookup'])} of the model is a lookup table that stays on disk)")
         say(f"  Cut into          {m['L']} layers" + (f" of {m['experts']} experts, {3 * m['d'] * m['ff'] * m['x'] / 1e6:.0f} MB each" if m["experts"] else ""))

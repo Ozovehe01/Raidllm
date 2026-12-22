@@ -1,7 +1,8 @@
 # raidllm
 
 Run one language model across your own computers. Their memory is combined, so a
-model too big for any one of them can run on all of them together. If one of them
+model too big for any one of them can run on all of them together. Graphics cards are used
+where there are any, next to laptops that have none. If one of them
 disappears in the middle of an answer, the others carry on from the same word. That
 includes the one that leads: another computer takes over.
 
@@ -24,6 +25,14 @@ On Linux without an NVIDIA card, this first avoids a very large download:
 pip install torch --index-url https://download.pytorch.org/whl/cpu
 ```
 
+On **Windows with an NVIDIA card**, this first. Without it the card is not used:
+
+```bash
+pip install torch --index-url https://download.pytorch.org/whl/cu132
+```
+
+On Linux with an NVIDIA card and on a Mac, nothing extra is needed.
+
 ## Use
 
 On the main computer, the one you will type on:
@@ -45,12 +54,12 @@ Then the main computer asks you to allow it:
 - `once` lets it in until the main computer stops.
 - `n` refuses.
 
-**The chat page** opens in your browser. If it does not, open the address printed in
-the window. You can also do all of the above there: see the code, allow a computer,
-choose a model. Or stay in the window: when every computer is listed, press Enter on
-the main one and choose a model from the menu. The menu is worked out from the memory that is really free, and says
-which models fit, roughly how fast they will be, and which would survive losing a
-computer. The main computer downloads the model and passes it on to the others.
+**The chat page** opens in your browser. If it does not, open the address printed in the window.
+You can also do all of the above there: see the code, allow a computer, choose a model. Or stay in
+the window: when every computer is listed, press Enter on the main one and choose a model from the
+menu. The menu is worked out from the memory that is really free, and says which models fit,
+roughly how fast they will be, and which would survive losing a computer. The main computer
+downloads the model and passes it on to the others.
 
 ### The chat page
 
@@ -94,20 +103,22 @@ The computer that leads can change this in its settings, with `/one` and `/many`
 window, or with `raidllm start --one-at-a-time`. Then one person has the model and the others
 wait for their turn.
 
-Which is better? With SmolLM2 1.7B on three simulated computers of one test machine:
+Which is better? With SmolLM2 1.7B on three simulated computers of one test machine, on one
+processor core each:
 
 | Answers at the same time | Tokens a second, all together | For each |
 |---|---|---|
-| 1 | 6.5 | 6.5 |
-| 2 | 8.3 | 4.2 |
-| 4 | 15.7 | 3.9 |
-| 8 | 29.3 | 3.7 |
+| 1 | 8.2 | 8.2 |
+| 2 | 12.5 | 6.3 |
+| 4 | 17.2 | 4.3 |
+| 8 | 28.0 | 3.5 |
 
 A token is about three quarters of an English word.
 
-So with eight people asking, the group gets over four times as much done, while each single
-answer is written a little more than half as fast. When all eight ask in the same moment, the
-last one waits 12 to 15 seconds for the first word, because every question has to be read first. Every answer has exactly the same words as if it had been alone.
+So with eight people asking, the group gets more than three times as much done, while each single
+answer is written a little less than half as fast. When all eight ask in the same moment, the last
+one waits 11 to 16 seconds for the first word, because every question has to be read first. Every
+answer has exactly the same words as if it had been alone.
 
 If memory runs short because computers left, raidllm makes room for fewer answers before it
 stops. Those that lost their place wait for a new one, and go on where they were.
@@ -122,7 +133,8 @@ stops. Those that lost their place wait for a new one, and go on where they were
 | `/remove NAME` | forget a computer and disconnect it now |
 | `/new` | start a new conversation |
 | `/one`, `/many` | one person at a time, or everyone at once |
-| `/quit` | stop |
+| `/quit` | leave. Another computer leads from then on, in the middle of an answer if need be |
+| `/end` | stop it for everyone |
 
 On the other computers you can type:
 
@@ -132,9 +144,9 @@ On the other computers you can type:
 | `/devices` | who holds what |
 | `/quit` | stop helping |
 
-`/quit` on the main computer ends the session for everyone. If it is closed, crashes,
-sleeps or loses its network instead, another computer takes over. When it is back, run
-`raidllm start` there as usual: it joins as a helper, and `/here` takes the lead back.
+The same happens when the main computer is closed, crashes, sleeps or loses its network: another
+one takes over. When it is back, run `raidllm start` there as usual: it joins as a helper, and
+`/here` takes the lead back.
 
 What you type in a window is on the page of the same computer, and nowhere else.
 
@@ -144,6 +156,71 @@ If a computer is not found by itself, use the address shown on the main one:
 `raidllm join 192.168.1.20:7420`. A firewall may ask for permission the first time.
 The main computer has to be reachable (TCP port 7420, and UDP 7421 for finding it).
 For others to take over from it, they must be allowed to receive connections as well.
+
+## Speed: graphics cards, memory and the network
+
+For every word, a computer reads all the weights of its layers from memory once. So the time for
+a word is mostly **how much is read, divided by how fast the memory is**. That leaves three things
+to improve, and raidllm works on each.
+
+**Read from faster memory.** A graphics card has its own, several times faster:
+
+| Memory | GB a second, at most | Qwen3 8B reads 4.7 GB a word, so at most |
+|---|---|---|
+| Laptop, two DDR4-3200 modules | 51 | 11 tokens a second |
+| Laptop, two DDR5-5600 modules | 90 | 19 |
+| RTX 5060 in a laptop | [384](https://www.notebookcheck.net/Nvidia-GeForce-RTX-5060-Laptop-Benchmarks-and-Specs.934941.0.html) | 81 |
+
+These are ceilings worked out from the memory alone. On the processor, raidllm reaches a little
+under half of them, measured on a test machine. On cards it has not been measured yet.
+
+Of the 36 layers of this model, a card with 8 GB holds all, with room for about four
+conversations. One with 6 GB holds all with a single conversation, one with 4 GB about 22. raidllm
+fills the cards first, wherever they are, and gives only what is left to the processors. A laptop
+that has nothing to do then keeps copies and steps in when another leaves. So one gaming laptop in
+the group makes everybody's answers faster, and the others are its safety net: if none of them
+could hold its copy alone, several share it. In a test the computer with the only card, which was
+also the main one, was killed in the middle of an answer. Two ordinary ones had its layers and all
+of its memory of the conversation between them, and went on after 1.3 seconds.
+
+More conversations at once take room on the card, so raidllm allows only as many as leave at least
+half of the speed. With `/one` before choosing the model, one person has the whole card.
+
+**Read less.** Weights take about 5 bits instead of 16. In a model made of experts only a tenth is
+read for each word: Qwen3 30B with experts reads 1.9 GB, less than half of the 8B model.
+
+**Get more words out of one reading.** A second word in the same pass costs a processor only about
+14% more, and a card next to nothing. So a small model guesses the next words, and the large one
+checks several at once. Wrong guesses are thrown away: the answer is word for word the same. And
+the words of several people travel together. raidllm measures how long guessing takes and does it
+only when it pays.
+
+Which cards work:
+
+| | |
+|---|---|
+| NVIDIA RTX 2050, RTX 30, 40 and 50 | yes, but not tried on a real one yet |
+| Apple M1 and newer | yes, but not tried on a real one yet |
+| NVIDIA GTX, RTX 20 and older | the processor is used |
+| AMD and Intel | the processor is used |
+
+Every card first has to calculate a real layer and get the same result as the processor, apart
+from rounding, and be faster. If not, it is left alone. Models made of experts still run on
+processors only. To keep the card free, for a game for example, set `RAIDLLM_GPU=off`, or
+`RAIDLLM_GPU_GB=4` to lend 4 GB of it.
+
+What helps most, in this order: a laptop with a card, and let it lead (`/here`); two memory
+modules instead of one, which doubles the speed of the memory; plugging in the charger; a cable.
+
+### Wi-Fi or cable
+
+Both work, also mixed. All that is needed is that the computers are in the same network. They send
+each other only the result of a layer, 8 KB a word for Qwen3 8B, so it is not the amount that
+counts but the delay: a few thousandths of a second for each step over Wi-Fi, less than one over
+cable. With two or three computers that is small beside the calculating. With ten computers, or
+with cards, it is not, and a cable to a simple switch is worth it. A cable also helps with the
+first start, when the model is copied to everyone, 4.3 GB for Qwen3 8B. The hotspot of a phone
+works if it lets the computers see each other.
 
 ## Bringing a class or a club together
 
@@ -166,12 +243,12 @@ theirs and send you the result:
 raidllm plan --measure
 ```
 
-**raidllm can plan the DeepSeek models but not run them yet.** It runs the ones in the
-table below. "All together" is what the laptops could do if they always had enough to do;
-raidllm itself writes at most eight answers at a time.
-The estimate was checked against eleven real laptops running a model of 975 billion
-numbers ([Cascadia](https://arxiv.org/abs/2610.07219)): it came within 8% of their measured
-speed. It says nothing about how long the first word takes after a long question.
+**raidllm can plan the DeepSeek models but not run them yet.** It runs the ones in the table
+below. "All together" is what the laptops could do if they always had enough to do; raidllm itself
+writes at most eight answers at a time. The estimate was checked against eleven real laptops
+running a model of 975 billion numbers ([Cascadia](https://arxiv.org/abs/2610.07219)): it came
+within 8% of their measured speed. It says nothing about how long the first word takes after a
+long question.
 
 ## Models made of experts
 
@@ -248,18 +325,16 @@ answers are being written and how many wait.
 - Conversations from versions 0.5 and 0.6 are not shown any more. Their files were left
   where they were, in `~/.raidllm/chats`.
 
-**What this cannot hide.** To answer a question, computers have to work on it. The one that
-leads has the words in memory while it answers and for up to ten minutes after, and the one
-with the first layers gets numbers that stand for single words. Even in the middle of a
-model, researchers
-[recovered 88% of the words](https://www.alphaxiv.org/abs/2503.09022) from such numbers.
-raidllm never shows or stores them, but someone who changes the program on their computer
-could read along. The memory of the running conversation is also copied to a hidden file on
-its neighbours' disks, not encrypted, and removed with the session. So this protects you
-from curious eyes. It does not protect you from a determined member of the group. On your
-own computer, your login and your disk encryption have to protect your conversations.
-Compute with people you trust, and keep real secrets for a model that fits on your own
-computer alone.
+**What this cannot hide.** To answer a question, computers have to work on it. The one that leads
+has the words in memory while it answers and for up to ten minutes after, and the one with the
+first layers gets numbers that stand for single words. Even in the middle of a model, researchers
+[recovered 88% of the words](https://www.alphaxiv.org/abs/2503.09022) from such numbers. raidllm
+never shows or stores them, but someone who changes the program on their computer could read
+along. The memory of the running conversation is also copied to a hidden file on its neighbours'
+disks, not encrypted, and removed with the session. So this protects you from curious eyes. It
+does not protect you from a determined member of the group. On your own computer, your login and
+your disk encryption have to protect your conversations. Compute with people you trust, and keep
+real secrets for a model that fits on your own computer alone.
 
 ## How it survives a loss
 
@@ -291,29 +366,34 @@ load, for example after a loss.
 
 ## Limits
 
-- New computers can only be paired while the original main computer is there.
-- Pressing `/quit` or Ctrl+C on the main computer ends the session; nobody takes over.
-- A computer only offers to take over if leading fits in its memory: 1.5 to 1.8 GB
-  for the Qwen3 models. If none has the room, the main computer has to stay on.
+Gone since the last version: it uses graphics cards, `/quit` on the main computer no longer ends the
+session for everyone, and guessing ahead works with several answers at once.
+
+Still there:
+
+- **Not tried on real laptops yet.** Tested with SmolLM2 1.7B, Qwen3 8B and Qwen3 30B with
+  experts, as separate processes on one Linux machine, takeovers also with a separate virtual
+  network for each. Not on Windows, on a Mac or over real Wi-Fi. The use of a card was tested with
+  a pretended one. The other models are checked against their published files but were not run.
+- Models made of experts do not use graphics cards.
+- New computers can only be paired while the original main computer is there, because only it
+  keeps the list of who is trusted. Those already paired can come and go at any time.
+- A computer can only take over if leading fits in its memory: 1.5 to 1.8 GB
+  for the Qwen3 models, besides its layers. If none has the room, the main computer has to stay on.
 - Right after work has moved between computers, the copies take a moment to fill. A
   loss in that moment still loses no text, but the conversation has to be reread.
-- It computes on the processor only, not on graphics cards.
-- Reading a long text is slower than with uncompressed weights.
+- A card rounds a little differently than a processor. When processors take over
+  the work of a lost card, no word is lost, but the rest of the answer may be worded differently than it would
+  have been. Between processors it is the same, word for word.
 - With an expert model, a loss before the first copies are finished can leave holes. The
   answer then waits until that computer is back.
-- Text only: no pictures, no PDFs, no search on the web.
-- With several answers at once, the trick that makes a single answer faster (a small model
-  guesses the next words) is off.
 - What the main computer itself had asked stops when it is lost. `Continue` finishes it later.
+- Reading a long text is slower than with uncompressed weights.
 - Balanced and lively answers are somewhat slower than exact ones, because the small
   model guesses the next words right less often.
 - The page remembers which words the model was unsure of, not whether it was right. A
   model can be sure and wrong.
-- Tested with SmolLM2 1.7B, Qwen3 8B and Qwen3 30B with experts, as separate processes on
-  one Linux machine.
-  Takeovers were also tested with a separate virtual network for each. The other
-  models are checked against their published files but were not run. Not yet tested
-  on Windows, on a Mac or over real Wi-Fi.
+- Text only: no pictures, no PDFs, no search on the web.
 
 ## Tests
 
@@ -338,6 +418,10 @@ RAIDLLM_HOME=~/.raidllm python tests/takeover.py main
 ```
 
 ```bash
+RAIDLLM_HOME=~/.raidllm RAM=4 python tests/takeover.py card
+```
+
+```bash
 RAIDLLM_HOME=~/.raidllm python tests/page.py lost
 ```
 
@@ -347,6 +431,13 @@ RAIDLLM_HOME=~/.raidllm python tests/page.py many
 
 ```bash
 RAIDLLM_HOME=~/.raidllm python tests/page.py own
+```
+
+With graphics cards, on a rented computer at [modal.com](https://modal.com). It uses your account
+there, below 2 dollars for everything by our estimate:
+
+```bash
+modal run tests/laptops.py
 ```
 
 The tests for expert models use a small stand-in, made from SmolLM2 135M:

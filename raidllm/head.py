@@ -5,16 +5,16 @@ only record what arrived.
 
 Several conversations are answered at once, each in its own lane (see model.py). While
 one computer works on the words of some, the next one works on those of others, so
-nobody waits. With a single conversation, guessed words fill the gaps instead.
+nobody waits. Guessed words fill the gaps that remain, and ride along with the others.
 """
-import hashlib, os, queue, secrets, threading, time
+import hashlib, math, os, queue, secrets, threading, time
 import torch
 from copy import copy
 from itertools import permutations
-from . import experts, fetch, net
+from . import cards, experts, fetch, net
 from .worker import runs
 from .succession import spare
-from .model import BLOCK, Drafter, Ends, block, choose
+from .model import BLOCK, Drafter, Ends, best_dtype, block, choose
 
 CHUNK, SIP = 4 * BLOCK, BLOCK                 # words read at once: alone, and while others get answers
 
@@ -56,7 +56,8 @@ class Dev:
         ip = net.my_ip() if conn.ip.startswith("127.") else conn.ip
         self.id, self.conn, self.name, self.addr, self.uid = id, conn, name, (ip, port), uid
         self.lo = self.hi = 0
-        self.ms, self.cap, self.info = 1.0, 0, info
+        self.ms, self.cap, self.info = 1.0, 0, info       # ms: for a layer on its processor
+        self.fast, self.fms = 0, 0.0                      # layers that fit on its graphics card, and ms for one there
         self.links, self.progress, self.failed, self.direct = set(), None, None, True
         self.seen, self.gap, self.gone = time.monotonic(), 0.0, False
         self.keep_log, self.last = False, {}
@@ -79,7 +80,7 @@ class Dev:
         """What it could hold if the memory of conversations took less room.
         old, new: bytes for a layer. saved: the difference. Returns {name: value}."""
         if self.fit is None:
-            return dict(cap=min(L, int(self.cap * old // new)))
+            return dict(cap=min(L, int(self.cap * old // new)), fast=min(L, int(self.fast * old // new)))
         free, dense = self.room + 2 * self.dense, self.dense - saved
         whole = dense + sum(1 for k in self.every if k[0] == 0) * self.size
         return dict(dense=dense, room=free - 2 * dense, fit=int(min(L, free // whole)), cap=int(min(L, self.cap * self.dense // dense)))
@@ -89,21 +90,47 @@ class Dev:
         return self.hi - self.lo
 
 
+HOP = 3                                       # ms from one device to the next
+
+
+def on_card(d):
+    return getattr(d, "fast", 0)
+
+
+def took(n, d):
+    """Milliseconds for n layers on d: the first ones are on its graphics card."""
+    f = min(n, on_card(d))
+    return n * d.ms if not f else f * d.fms + (n - f) * d.ms
+
+
 def cost(n, d):
-    """Seconds-like cost of n layers on d; impossible beyond its memory. Experts
-    that do not fit next to their layer have to be asked for elsewhere."""
+    """Cost of n layers on d; impossible beyond its memory. Experts that do not fit
+    next to their layer have to be asked for elsewhere."""
     fit = getattr(d, "fit", None)
-    return (n + (max(0, n - fit) / 2 if fit is not None else 0)) * d.ms if n <= d.cap else 1e9 + n
+    return took(n, d) + (max(0, n - fit) / 2 * d.ms if fit is not None else 0) if n <= d.cap else 1e9 + n
+
+
+def strain(parts, card):
+    """What a division costs. parts: [(device, how many layers)]. Among equals it is the
+    slowest one that holds up all others. With a graphics card among them it matters
+    more how long a word takes on its way through everyone."""
+    costs = [cost(n, d) for d, n in parts if n]
+    return sum(costs) + max(costs) + HOP * (len(costs) - 1) if card else max(costs)
+
+
+RISK = 1.15                                   # one device less that nobody could replace is worth 15% of speed
 
 
 def plan(devs, L):
-    """Give layers one at a time to whoever would still finish first."""
+    """Give layers one at a time to whoever would still finish first, but graphics
+    cards are filled before any processor gets one. Not everyone may get a layer."""
     devs = [d for d in devs if d.cap > 0]
     if sum(d.cap for d in devs) < L:
         raise NoRoom
     n = {d.id: 0 for d in devs}
     for _ in range(L):
-        d = min((d for d in devs if n[d.id] < d.cap), key=lambda d: (n[d.id] + 1) * d.ms)
+        d = min((d for d in devs if n[d.id] < on_card(d)), key=lambda d: took(n[d.id] + 1, d), default=None) \
+            or min((d for d in devs if n[d.id] < d.cap), key=lambda d: took(n[d.id] + 1, d))
         n[d.id] += 1
     out, at = [], 0
     for d in devs:
@@ -146,8 +173,24 @@ def split(devs, L):
     return out
 
 
-def heirs(devs, i):
-    """Who adopts device i's layers: its neighbours, cut where it hurts least."""
+def heirs(devs, i, idle=()):
+    """Who adopts device i's layers: its neighbours, cut where it hurts least. If they
+    cannot, one of the idle ones, which have no layers of their own, or as few of them
+    as have the room together."""
+    hs = _next(devs, i)
+    if not fits(hs):
+        n, lo = devs[i].hi - devs[i].lo, devs[i].lo
+        able = sorted((d for d in idle if getattr(d, "fit", None) is None), key=lambda d: (-d.cap, d.id))
+        one = [d for d in able if d.cap >= n]
+        if one:
+            return [(min(one, key=lambda d: (took(n, d), d.id)), lo, lo + n)]
+        for k in range(2, len(able) + 1):
+            if sum(d.cap for d in able[:k]) >= n:
+                return [(d, lo + a, lo + b) for d, a, b in plan(able[:k], n)]
+    return hs
+
+
+def _next(devs, i):
     d, up = devs[i], devs[i - 1] if i else None
     dn = devs[i + 1] if i + 1 < len(devs) else None
     if up and dn:
@@ -167,14 +210,15 @@ class _As:
 
     def __init__(self, d, lo, hi):
         self.id, self.lo, self.hi, self.n, self.ms, self.cap = d.id, lo, hi, hi - lo, d.ms, d.cap
-        self.fit = getattr(d, "fit", None)
+        self.fit, self.fast, self.fms, self.dev = getattr(d, "fit", None), on_card(d), getattr(d, "fms", 0), d
 
 
-def weak(layout, main=None):
-    """How many devices of [(dev, lo, hi)] could not be replaced by their neighbours
-    alone. The main device does not count: without it there is no cluster."""
-    ds = [_As(*x) for x in layout]
-    return sum(d.id != main and not fits(heirs(ds, i)) for i, d in enumerate(ds))
+def weak(layout, main=None, idle=()):
+    """How many devices of [(dev, lo, hi)] could not be replaced by their neighbours or
+    an idle one. The main device does not count: without it there is no cluster."""
+    ds = [_As(*x) for x in layout if x[1] < x[2]]
+    idle = [_As(d, 0, 0) for d in idle]
+    return sum(d.id != main and not fits(heirs(ds, i, idle)) for i, d in enumerate(ds))
 
 
 def arrange(p, main=None):
@@ -285,6 +329,7 @@ class Head:
         self.devs, self.spares, self.events, self.joining = [], [], [], None
         self.flight, self.frame, self.lane = {}, 0, self.lanes[0]        # flight: {frame: (does it only read, lanes in it)}
         self.exposed, self.calm = [], -1
+        self.guards, self.standing = {}, set()                # who has the copies of whose layers: {id: [(device, lo, hi)]}; the idle ones among them
         self.watch, self.version, self.redo = {}, 0, False
         self.had = 0                          # how many lanes there were before memory ran short
         self.every, self.short, self.safety = [], 0, None
@@ -357,9 +402,10 @@ class Head:
             m = dict(t="state", term=self.term, gen=self.gen, leader=self.uid, many=self.many, lanes=news)
             if full:
                 m.update(epoch=self.epoch, mid=self.mid, model=self.model, ctx=self.ctx, count=len(self.lanes), nid=self.nid,
-                         layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms,
+                         layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms, fast=d.fast, fms=d.fms,
                                       keep_log=d.keep_log, addr=d.addr, room=d.room, dense=d.dense, size=d.size,
-                                      fit=d.fit) for d in self.devs])
+                                      fit=d.fit, guards=[(h.id, lo, hi) for h, lo, hi in self.guards.get(d.id, ())])
+                                 for d in self.devs + [d for d in self.spares if d.fit is None and not self.is_dead(d)]])
             w.conn.send(m)
             w.sent = now
 
@@ -379,38 +425,41 @@ class Head:
         room = spare(self.model, self.ctx, self.size, sum(x["hi"] - x["lo"] for x in rep["layout"] if x["uid"] == self.uid))
         self.current = self._describe()
         self.open()                           # the others arrive while we load
-        self.ends = Ends(self.target)
-        self._know_experts()
-        self.drafter = Drafter(fetch.folder(entry["guesser"]), self.ctx)
-        want = {x["id"] for x in rep["layout"] if x["uid"] != gone}
+        self._own(entry)
+        want, idle = {x["id"] for x in rep["layout"] if x["uid"] != gone}, []
         while want - set(self.known) and time.monotonic() - t0 < 4:
             time.sleep(0.01)
         self.expect, devs, same = {}, [], True
         for x in rep["layout"]:
-            d = self.known.get(x["id"])
+            d, busy = self.known.get(x["id"]), x["lo"] < x["hi"]
+            if d is None and not busy:
+                continue
             if d is None:
                 name = self.door.name if x["uid"] == self.uid else self.names.get(x["uid"], x["name"])
                 d = Dev(x["id"], _Gone(), name, 0, {}, x["uid"])
                 d.lo, d.hi, d.cap, d.ms, d.gone = x["lo"], x["hi"], x["cap"], x["ms"], True
+                d.fast, d.fms = x["fast"], x["fms"]
             else:
                 k = d.kept
                 d.experts({**x, **k.get("experts", {})})
                 d.every = self.every
-                same = same and (k["epoch"], k["lo"], k["hi"]) == (self.epoch, d.lo, d.hi)
+                same = same and (not busy or (k["epoch"], k["lo"], k["hi"]) == (self.epoch, d.lo, d.hi))
                 self.gen, self.top = max(self.gen, k["gen"]), max(getattr(self, "top", 0), k["epoch"])
-            devs.append(d)
+            (devs if busy else idle).append(d)
         self.loaded = time.monotonic() - t0
-        for d in devs:                        # leading takes memory that layers could have had
+        for d in devs + idle:                 # leading takes memory that layers could have had
             if self.is_local(d) and not d.gone:
                 held = d.hi - d.lo
                 d.cap = min(d.cap, held + max(0, int(room // fetch.layer_ram(entry, self.size))))
         self._share_peers()
+        self.guards = {x["id"]: [(self.known[i], lo, hi) for i, lo, hi in x["guards"] if i in self.known] for x in rep["layout"]}
+        self.spares = idle
         if same:
             self.devs = devs
             self.recover()
         else:                                 # the old leader was lost while it was reorganising
             self.epoch = max(self.epoch, getattr(self, "top", 0)) + 1
-            self.spares = [d for d in devs if not d.gone]
+            self.spares = [d for d in devs if not d.gone] + idle
             try:
                 self._rebuild()
             except Dead:
@@ -440,6 +489,20 @@ class Head:
         self.lane = self.lanes[0]
         self.flight.clear()
 
+    def _own(self, entry):
+        """What only the leader has: the first and last step, and the model that guesses.
+        On the graphics card if it has room to spare, because there guessing pays most."""
+        guesser, card = fetch.folder(entry["guesser"]), cards.find()
+        if card and card.free() > 1.3 * fetch.head_ram(entry, self.ctx):
+            card = cards.trial(guesser, best_dtype(guesser)[1])[0]
+        else:
+            card = None
+        self.ends = Ends(self.target, card=card)
+        self._know_experts()
+        self.drafter = Drafter(guesser, self.ctx, card)
+        for _ in range(3):
+            self.drafter.draft([(0, [1, 2, 3], None)])        # how long does a guess take?
+
     def _know_experts(self):
         c = self.ends.cfg
         self.every, self.short = [(l, s) for l in range(c.L) for s in range(experts.stripes(c.experts))], 0
@@ -458,9 +521,7 @@ class Head:
         self.ends = self.drafter = None       # free the old one first
         entry, self.target = fetch.CATALOG[model], fetch.folder(model)
         self.model, self.eos = model, entry["end"]
-        self.ends = Ends(self.target)
-        self._know_experts()
-        self.drafter = Drafter(fetch.folder(entry["guesser"]), self.ctx)
+        self._own(entry)
         with self.lock:
             self.mid += 1
             while not self.arrivals.empty():
@@ -474,7 +535,7 @@ class Head:
         self._line()
 
     def _offer(self, d):
-        d.lo = d.hi = d.cap = 0
+        d.lo = d.hi = d.cap = d.fast = 0
         d.fit, d.ram, d.disk, d.told = None, set(), set(), None
         d.failed, d.progress = None, None
         d.conn.send(dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx, lanes=len(self.lanes),
@@ -532,6 +593,7 @@ class Head:
             if x and kept and kept["mid"] == self.mid:      # it followed us here, layers and memory included
                 d = conn.dev = Dev(x["id"], conn, name, msg["port"], info, uid)
                 d.lo, d.hi, d.cap, d.ms, d.keep_log, d.kept = x["lo"], x["hi"], x["cap"], x["ms"], x["keep_log"], kept
+                d.fast, d.fms = x["fast"], x["fms"]
                 conn.send(dict(t="welcome", id=d.id, term=self.term))
                 self.known[d.id] = d
             else:
@@ -609,6 +671,7 @@ class Head:
                 if self.current and msg["mid"] == self.current["mid"]:
                     if t == "ready":
                         d.ms, d.cap = max(msg["ms"], 0.01), msg["cap"]
+                        d.fast, d.fms = msg.get("fast", 0), msg.get("fms", 0.0)
                         d.experts(msg)
                         d.every = self.every
                     if not d.cap:
@@ -794,16 +857,29 @@ class Head:
         return all(set(d.told["hold"]) <= d.ram and set(d.told["keep"]) <= d.disk
                    for d in self._here() if d.told and not d.gone)
 
+    def _heirs(self, i):
+        """Who would adopt the layers of device i. If it is ours, one of them has to lead as well."""
+        ds, idle = [_As(d, d.lo, d.hi) for d in self.devs], [_As(d, 0, 0) for d in self.spares if not self.is_dead(d)]
+        after = next(iter(self._ranked()), None) if self.is_local(self.devs[i]) else None
+        for x in ds + idle if after and self.current else ():
+            if x.dev.uid == after.uid and x.fit is None:
+                entry = fetch.CATALOG[self.model]
+                x.cap = max(x.n, x.cap - math.ceil(fetch.head_ram(entry, self.ctx) / fetch.layer_ram(entry, self.size)))
+        return [(x.dev, lo, hi) for x, lo, hi in heirs(ds, i, idle)]
+
     def _protect(self):
         """Stream each device's KV to exactly the devices that would adopt it."""
         self.exposed = []                     # whose loss means rereading the conversation
+        self.standing, self.guards = set(), {}                # idle ones that keep a copy
         for i, d in enumerate(self.devs if self.mirror_on else ()):
-            tg, hs = [], heirs(self.devs, i)
+            tg, hs = [], self._heirs(i)
+            self.standing |= {h for h, _, _ in hs if h in self.spares}
             if d.id == self._main() or not fits(hs):
                 if d.id != self._main():
                     self.exposed.append(d)
                 d.conn.send(dict(t="mirror_out", targets=[], n={}))
                 continue
+            self.guards[d.id] = hs
             for h, lo, hi in hs:
                 k = f"e{self.epoch}-{d.id}-{lo}-{hi}"
                 h.conn.send(dict(t="mirror_in", key=k, lo=lo, hi=hi))
@@ -839,11 +915,14 @@ class Head:
             d = self.arrivals.get()
             if not self.is_dead(d) and d.cap and d not in self.spares:
                 self.spares.append(d)
+                self.version += 1             # followers need to know
                 self._share_peers()
                 self.stirred = True
+                self.redo = self.redo or bool(self.exposed)      # perhaps it can keep a copy
         for d in [d for d in self.spares if self.is_dead(d)]:
             self.spares.remove(d)
             self.stirred = True
+            self.redo = self.redo or d in self.standing
         for d in list(self.known.values()):   # gone before taking part
             if self.is_dead(d) and d not in self.devs and not (self.joining and self.joining["d"] is d):
                 self._retire(d)
@@ -869,6 +948,7 @@ class Head:
                 time.sleep(0.1)
         self.devs = [d for d, _, _ in p]
         self.spares = [d for d in pool if d not in self.devs]
+        self._rest(self.spares)
         self.wish = None
         for d, lo, hi in p:
             d.lo, d.hi, d.keep_log = lo, hi, False
@@ -881,6 +961,14 @@ class Head:
         self._cancel()
         self._configure()
         self._protect()
+
+    def _rest(self, ds):
+        """They have no layers now."""
+        for d in ds:
+            d.lo = d.hi = 0
+            d.keep_log = False
+            if not self.every or not d.told:  # with experts of its own it stays at work
+                d.conn.send(dict(t="rest"))
 
     def _fewer(self, pool):
         """Too little memory for this many conversations at once. If it is enough for
@@ -940,11 +1028,16 @@ class Head:
             self.joining = None
         if len(dead) == 1 and not again:
             i = old.index(dead[0])
-            hs = heirs(old, i)
+            hs = self.guards.get(dead[0].id, [])
+            if not hs or sum(b - a for _, a, b in hs) < dead[0].n or any(self.is_dead(h) for h, _, _ in hs) or not fits(hs):
+                hs = self._heirs(i)
         simple = not again and (not dead or fits(hs))
         for d in dead:
             self._retire(d)
-        self.devs = [d for d in old if d not in dead]
+        stand = [h for h, _, _ in hs if h in self.spares] if simple and dead else []
+        for h in stand:
+            self.spares.remove(h)
+        self.devs = [d for d in old[:i] + stand + old[i:] if d not in dead] if stand else [d for d in old if d not in dead]
         self._cancel()
         if simple:
             h = self._inherit(dead[0], old[:i], hs, ev) if dead else n
@@ -995,40 +1088,44 @@ class Head:
         for a, lo, hi in hs:
             if hi > a.hi:
                 a.keep_log = False            # its output boundary moved
-            a.lo, a.hi = min(a.lo, lo), max(a.hi, hi)
+            a.lo, a.hi = (min(a.lo, lo), max(a.hi, hi)) if a.n else (lo, hi)
         return sum(have.values())
 
     # ---- gaining a device: prepared in the background while running
     def _placement(self, new):
-        """Best range for a newcomer, or None if it would not help."""
+        """Best range for a newcomer, or None if it would not help. Speed and safety make
+        one score, and every move has to improve it by a tenth: so it comes to rest."""
         L, every = self.ends.cfg.L, []
-        now = max(cost(d.n, d) for d in self.devs)
+        card = any(on_card(d) for d in self.devs + [new])
+        now, few = strain([(d, d.n) for d in self.devs], card), 0 if card else 1      # next to a card, some may not be needed
         edges = {d.lo for d in self.devs} | {L}
         for lo in range(L):
             for hi in range(lo + 1, min(L, lo + (new.cap if new.fit is None else min(new.cap, new.fit))) + 1):
                 if not any(lo <= e <= hi for e in edges):
                     continue                  # would cut one device in two
                 left = [d.n - max(0, min(hi, d.hi) - max(lo, d.lo)) for d in self.devs]
-                if min(left) <= 0:
+                if min(left) < few:
                     continue
-                c = max([cost(hi - lo, new)] + [cost(x, d) for x, d in zip(left, self.devs)])
+                c = strain([(new, hi - lo), *zip(self.devs, left)], card)
                 every.append((c, lo, hi))
         if not every:
             return None
         every.sort()
-        if every[0][0] > 0.9 * now and not self.exposed:
-            return None
 
         def after(lo, hi):
             keep = [(d, d.lo if d.lo < lo else max(d.lo, hi), d.hi if d.hi > hi else min(d.hi, lo)) for d in self.devs]
-            return weak(sorted(keep + [(new, lo, hi)], key=lambda x: x[1]), self._main())
-        near = [x for x in every if x[0] <= 1.15 * every[0][0]]     # nearly as fast: take the safest
-        return min(near, key=lambda x: (after(*x[1:]), x[0]))[1:]
+            idle = [x for x in getattr(self, "spares", ()) if x is not new] + [d for d, a, b in keep if a >= b]
+            return weak(sorted(keep + [(new, lo, hi)], key=lambda x: x[1]), self._main(), idle)
+        now *= RISK ** weak([(d, d.lo, d.hi) for d in self.devs], self._main(), getattr(self, "spares", ()))
+        score, lo, hi = min((c * RISK ** after(lo, hi), lo, hi) for c, lo, hi in every if c <= RISK * every[0][0])
+        return (lo, hi) if score <= 0.9 * now else None       # if not, it is more use with a copy
 
     def _shift(self):
         """Would moving layers between two neighbours clearly speed things up?
         After a loss at the end of the chain, one neighbour has inherited it all."""
-        now, risk = max(cost(d.n, d) for d in self.devs), weak([(d, d.lo, d.hi) for d in self.devs], self._main())
+        card, idle = any(on_card(d) for d in self.devs), getattr(self, "spares", ())
+        now = strain([(d, d.n) for d in self.devs], card)
+        risk = weak([(d, d.lo, d.hi) for d in self.devs], self._main(), idle)
         best = None
         for i in range(len(self.devs) - 1):
             a, b = self.devs[i], self.devs[i + 1]
@@ -1036,8 +1133,8 @@ class Head:
                 if m == a.hi:
                     continue
                 new = [(d, d.lo, m) if d is a else (d, m, d.hi) if d is b else (d, d.lo, d.hi) for d in self.devs]
-                c = max(cost(hi - lo, d) for d, lo, hi in new)
-                if c < 0.85 * now and (best is None or c < best[0]) and weak(new, self._main()) <= risk:
+                c = strain([(d, hi - lo) for d, lo, hi in new], card)
+                if c < 0.85 * now and (best is None or c < best[0]) and weak(new, self._main(), idle) <= risk:
                     best = (c, a, b, m)
         if best:
             _, a, b, m = best
@@ -1136,9 +1233,10 @@ class Head:
             else:
                 s.hi, s.keep_log = a, False
         d.lo, d.hi, d.keep_log = j["lo"], j["hi"], False
-        if j["new"]:
-            self.devs.append(d)
-        self.devs.sort(key=lambda x: x.lo)
+        idle = [x for x in self.devs if not x.n]
+        self.devs = sorted([x for x in self.devs if x.n] + [d] * j["new"], key=lambda x: x.lo)
+        self.spares += idle
+        self._rest(idle)
         self.joining = None
         self.epoch += 1
         self._cancel()
@@ -1280,21 +1378,64 @@ class Head:
         if len(busy) == 1:
             return self._feed_one(busy[0])
         did, D = False, len(self.devs)
-        for l in busy:                        # no new guesses: the words of the others fill the gaps
-            l.guess = l.guess[:max(0, l.sent - len(l.T))]
         while True:
             write = sorted((l for l in busy if l.sent == l.place), key=lambda l: l.turn)
             read = sorted((l for l in busy if l.sent < l.place), key=lambda l: l.turn)
             writers = sum(l.sent >= l.place for l in busy)
             reading = sum(r for r, _ in self.flight.values())
-            if write and len(self.flight) - reading < D:      # as many frames as devices: all of them work,
-                now = write[:-(-writers // D)]                # and words gather while they wait for their turn
-                self._send([(l, l.T[l.sent:], 1) for l in now])
+            if write and (len(self.flight) - reading < D or len(busy) < D):      # as many frames as devices: all of them work,
+                now = write[:-(-writers // D)]                # and words gather while they wait. Guesses let others pass
+                more = self._worth(len(busy))
+                self._send([(l, w, len(w)) for l in now for w in [(l.T + l.guess)[l.sent:][:1 + more(l)]]])
             elif read and reading < (max(1, D - 1) if writers else 2 * D + 1):
                 self._send([self._read(read[0], SIP if writers else CHUNK)])
-            else:
+            elif not writers:
                 return did
+            else:                             # enough is under way: time to guess
+                return self._guess(busy, len(self.flight) - reading) or did
             did = True
+
+    def _worth(self, chats):
+        """How many guesses to send along with each word when so many conversations are
+        being answered. A guess is right only sometimes, makes a frame a little longer,
+        and while the leader guesses, others may wait for it."""
+        D, slow = len(self.devs), max(self.devs, key=lambda d: took(d.n, d))
+        extra = 0.14 if slow.n > on_card(slow) else 0.02      # what one more word in a frame costs, compared to the first (measured)
+        first = took(slow.n, slow) / 1000 / (1 + 3 * extra)   # it was measured with four words
+        wait = 0.5 * self.drafter.takes(chats) if chats >= D else 0
+
+        def more(l):
+            if l.mode == "plain":
+                return 0
+            p = (l.stats["accepted"] + 2) / (l.stats["accepted"] + l.stats["misses"] + 4)
+
+            def speed(g):
+                return sum(p ** i for i in range(g + 1)) / (D * first * (1 + extra * (chats / D * (1 + g) - 1)) + (g + 1) * wait * (g > 0))
+            return max(range(8), key=speed)
+        return more
+
+    def _guess(self, busy, frames):
+        """Guess the next word of everybody who has too few guesses, all in one go. If
+        devices would be idle, send guesses on trust."""
+        D, writers = len(self.devs), [l for l in busy if l.sent >= l.place]
+        more, few = self._worth(len(busy)), len(busy) < D        # few: devices have nothing to do
+        room = [l for l in writers if l.mode != "plain" and len(l.T) + len(l.guess) < self.ctx - 8]
+        ahead = {l.i: len(l.T) + len(l.guess) - l.sent for l in room}
+        if few and frames < D + 1:
+            for l in sorted(room, key=lambda l: l.turn):
+                if ahead[l.i] >= l.k:
+                    self._send([(l, (l.T + l.guess)[l.sent:], ahead[l.i])])
+                    return True
+        want = [l for l in room if ahead[l.i] < (max(1 + more(l), l.k) if few else 1 + more(l) if more(l) else 0)]
+        return bool(want) and self._draft(want)
+
+    def _draft(self, ls):
+        got = self.drafter.draft([(l.i, l.T + l.guess, l.taste) for l in ls], lambda: self.tick() or any(l.halt for l in ls) or not self.inq.empty())
+        for l, y in zip(ls, got):
+            if y is not None:
+                l.guess.append(y)
+                l.stats["guessed"] += 1
+        return True
 
     @staticmethod
     def _read(l, most):
@@ -1317,10 +1458,7 @@ class Head:
             self._send([(l, (l.T + l.guess)[l.sent:], pending)])
             return True
         if room and can:
-            new = self.drafter.draft(l.T + l.guess, 1, l.taste, lambda: self.tick() or l.halt or not self.inq.empty())
-            l.guess += new
-            l.stats["guessed"] += len(new)
-            return True
+            return self._draft([l])
         return False
 
     def _take(self, segs, buf):

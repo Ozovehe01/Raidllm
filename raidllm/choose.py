@@ -1,10 +1,11 @@
 """Which models fit the devices that are here right now, and how well."""
 import shutil
 from . import fetch
-from .head import NoRoom, _As, arrange, fits, heirs, split
+from .head import NoRoom, _As, arrange, fits, heirs, split, took
 from .worker import usable
 
 OK, TIGHT, NO = "ok", "tight", "no"
+CALL = 0.3                                    # ms to start the work of one layer on a graphics card
 
 
 class _D:
@@ -12,6 +13,7 @@ class _D:
 
     def __init__(self, id, cap, ms):
         self.id, self.cap, self.ms, self.fit, self.room, self.dense, self.size = id, cap, ms, None, 0, 0, 0
+        self.fast, self.fms, self.lo, self.hi = 0, 0.0, 0, 0
 
 
 def weigh(name, devices, ctx, main_free_disk, running=None, lanes=1):
@@ -28,6 +30,7 @@ def weigh(name, devices, ctx, main_free_disk, running=None, lanes=1):
             part = min(share, 2 * room)
         if not is_main and part - info["stored"].get(name, 0) > info["disk"] * 0.95:
             cap = room = 0                    # cannot store its copy of the model
+            info = dict(info, card=None)
         d = _D(i, cap, 1.2 * params / max(info["rate"], 1) * 1000)
         d.lead = int(min(L, max(0, room - fetch.head_ram(m, ctx)) // per))      # its layers if it had to lead as well
         if "experts" in m["shape"]:
@@ -35,6 +38,15 @@ def weigh(name, devices, ctx, main_free_disk, running=None, lanes=1):
             d.size, d.every = fetch.experts_ram(m), [(0, 0)]
             d.fit, d.room, d.cap = cap, room, int(min(L, room // d.dense))
             d.lead = int(min(L, max(0, room - fetch.head_ram(m, ctx)) // d.dense))
+        elif info.get("card"):                # experts stay with the processor
+            c = info["card"]
+            d.fast = int(min(L, c["ram"] // (0.65 * params + (per - fetch.weight(m) * params) / 2)))
+            d.fms = 1.2 * params / max(c["rate"], 1) * 1000 + CALL
+            if d.fms >= d.ms:
+                d.fast = 0
+            elif not c["shared"]:
+                d.cap, d.lead = min(L, cap + d.fast), min(L, d.lead + d.fast)
+            d.fast = min(d.fast, d.cap)
         sims.append(d)
     out = dict(name=name, title=m["title"], note=m.get("note", ""), ready=name == running or fetch.complete(name),
                download=fetch.download_size(m), need=L * per + fetch.head_ram(m, ctx))
@@ -57,11 +69,13 @@ def weigh(name, devices, ctx, main_free_disk, running=None, lanes=1):
     else:
         total = sum(d.cap for d in sims)
         out["safe"] = bool(others) and all(total - d.cap >= L for d in others)
-    out["quick"] = _quick(p, [m for _, m in devices])
-    stages = [(hi - lo) * d.ms / 1000 for d, lo, hi in p]
+    used = {d.id for d, _, _ in p}
+    out["quick"] = _quick(p, [m for _, m in devices], [d for d in sims if d.id not in used and d.cap])
+    stages = [took(hi - lo, d) / 1000 for d, lo, hi in p]
     # About three tokens land between wrong guesses; a wrong guess costs one full
     # pass. The main device also does the guessing and the final scoring.
     rate = next((i["rate"] for i, is_main in devices if is_main), max(i["rate"] for i, _ in devices))
+    rate = max([rate] + [i["card"]["rate"] for i, is_main in devices if is_main and i.get("card")])
     g = fetch.CATALOG[m["guesser"]]
     guess = (g["shape"]["L"] * fetch._params(g) + g["shape"]["vocab"] * g["shape"]["d"]) / 2 / rate
     out["speed"] = 3 / (sum(stages) + max(stages) + 3 * guess + m["shape"]["vocab"] * m["shape"]["d"] / rate)
@@ -69,19 +83,19 @@ def weigh(name, devices, ctx, main_free_disk, running=None, lanes=1):
     return dict(out, state=OK if out["speed"] >= 2 else TIGHT)
 
 
-def _quick(p, mains):
+def _quick(p, mains, idle=()):
     """How many of the devices could be lost without reading the conversations again:
     their neighbours have room for their layers. Without the main device, the largest of
     the others also has to lead."""
     p, n = arrange(p), 0
     for i, (d, _, _) in enumerate(p):
-        ds = [_As(*x) for x in p]
+        ds, spare = [_As(*x) for x in p], [_As(x, 0, 0) for x in idle]
         if mains[d.id]:
-            x, y = max(((x, y) for x, (y, _, _) in zip(ds, p) if y is not d), key=lambda x: x[1].lead, default=(None, None))
+            x, y = max([(x, y) for x, (y, _, _) in zip(ds, p) if y is not d] + list(zip(spare, idle)), key=lambda x: x[1].lead, default=(None, None))
             if not x or y.lead < x.n:         # it cannot even keep its own
                 continue
             x.cap = y.lead
-        n += fits(heirs(ds, i))
+        n += fits(heirs(ds, i, spare))
     return n
 
 
@@ -91,12 +105,16 @@ def options(devices, ctx, home=None, running=None):
 
 
 def lanes(name, devices, ctx, most=8):
-    """How many conversations at once there is room for, without giving up anything else."""
-    one = weigh(name, devices, ctx, 1e18, name)
+    """How many conversations at once there is room for, without giving up safety, or more
+    than half of the speed: on a graphics card they take the place of layers."""
+    one, card = weigh(name, devices, ctx, 1e18, name), any(i.get("card") for i, _ in devices)
+
+    def bare(x):                              # devices that nobody could replace at once
+        return x.get("uses", 0) - x.get("quick", 0)
     for n in range(most, 1, -1):
         x = weigh(name, devices, ctx, 1e18, name, n)
-        if x["state"] != NO and x["safe"] >= one.get("safe", False) and x["uses"] <= one.get("uses", 0) and x.get("disk", 0) <= one.get("disk", 0) \
-                and x["quick"] >= one.get("quick", 0):
+        if x["state"] != NO and x["safe"] >= one.get("safe", False) and x.get("disk", 0) <= one.get("disk", 0) and bare(x) <= bare(one) \
+                and (x["speed"] >= 0.5 * one["speed"] if card else x["uses"] <= one["uses"]):
             return n
     return 1
 

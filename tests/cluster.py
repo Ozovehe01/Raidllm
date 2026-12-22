@@ -7,10 +7,15 @@ usage: RAIDLLM_HOME=... [MODEL=qwen3-8b] python tests/cluster.py SCENARIO
   relay    same as kill, with every device-to-device connection blocked
   two      two of three devices vanish at once
   memory   too few devices remain; one returns and the answer continues
+  card     one device has a (pretended) graphics card that holds the whole model; it is lost, and another one with a card arrives
+  part     the same with a card that holds only some of the layers
   varied   answers with chance in them: the same with and without guessing ahead and after a loss; stopping; odds
   speed    tokens per second by mode
   many     LANES conversations at once: how fast together, and the same words as when each is alone (FAST=1: only how fast)
-  manykill the same, and a device is killed while all of them are being answered"""
+  manykill the same, and a device is killed while all of them are being answered
+On a computer with a real graphics card (see laptops.py):
+  CARD=6 gives device B at most 6 GB of it, LEAD=6 the leader; without them nobody uses it
+  CORES=4 processor cores for each device and for the leader"""
 import json, os, random, signal, subprocess, sys, tempfile, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
@@ -23,15 +28,22 @@ def home(name):
         if os.path.exists(mine): os.symlink(mine, os.path.join(d, "catalog.json"))
     return d
 os.environ.update(RAIDLLM_HOME=home("main"), RAIDLLM_FIND_PORT=str(FIND), **({"RAIDLLM_NO_DIRECT": "1"} if what == "relay" else {}))
-os.sched_setaffinity(0, {0})
+CORES, CARD, LEAD = int(os.environ.get("CORES", 1)), os.environ.pop("CARD", ""), os.environ.pop("LEAD", "")
+ALL = sorted(os.sched_getaffinity(0))
+def pin(i):
+    try: os.sched_setaffinity(0, set(ALL[i * CORES:(i + 1) * CORES]) or set(ALL))
+    except OSError: pass                      # some rented computers do not allow it; the number of threads is limited anyway
+def limit(gb): return {"RAIDLLM_GPU_GB": gb} if gb else {"RAIDLLM_GPU": "off"}
+os.environ.update(limit(LEAD))
+pin(0)
 import torch
-torch.set_num_threads(1)
+torch.set_num_threads(CORES)
 from tokenizers import Tokenizer
 from raidllm import fetch, pair, q4
 from raidllm.head import Head
 from raidllm.succession import Door
 MODEL = os.environ.get("MODEL", "smollm2-1.7b")
-q4.warmup(1)
+q4.warmup(CORES)
 tok = Tokenizer.from_file(fetch.folder(MODEL) + "/tokenizer.json").compile()
 trusted = pair.Trusted(); uid = trusted.d["cluster"]
 door = Door(uid, "Main", uid, trusted=trusted)
@@ -44,8 +56,8 @@ def device(name, core, **env):
     id, key, _ = trusted.add(name)            # pairing itself is covered by netcheck.py
     d, c = home(name), trusted.d["cluster"]
     json.dump({c: dict(id=id, key=key, name=name, main="Main", cluster=c, once=False, addr=["127.0.0.1", 9])}, open(d + "/known.json", "w"))
-    procs[name] = subprocess.Popen([sys.executable, "-m", "raidllm", "join", "--threads", "1"], cwd=ROOT, start_new_session=True, stdin=subprocess.PIPE,
-        env=dict(os.environ, RAIDLLM_HOME=d, NUMBA_NUM_THREADS="1", **env), preexec_fn=lambda: os.sched_setaffinity(0, {core}),
+    procs[name] = subprocess.Popen([sys.executable, "-m", "raidllm", "join", "--threads", str(CORES)], cwd=ROOT, start_new_session=True, stdin=subprocess.PIPE,
+        env={**{k: v for k, v in os.environ.items() if not k.startswith("RAIDLLM_GPU")}, **limit(""), "RAIDLLM_HOME": d, "NUMBA_NUM_THREADS": str(CORES), **env}, preexec_fn=lambda: pin(core),
         stdout=open(d + "/log", "w"), stderr=subprocess.STDOUT)
 
 def gather(n):
@@ -61,24 +73,26 @@ def prompt(q, pad=0): return tok.encode("<|im_start|>user\n" + "The market opens
 signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped from outside"))      # so that the devices are stopped as well
 try:
     cap = {"RAIDLLM_RAM_GB": "1.75"} if what == "memory" else {}
-    for i, n in enumerate("ABC"): device(n, i + 1, **cap)
-    gather(3); print(f"3 devices ready after {time.monotonic() - T0:.1f}s:", [(d.name, round(d.ms, 1), d.cap) for d in h.spares], flush=True)
+    card = {"RAIDLLM_GPU": "", "RAIDLLM_GPU_GB": CARD} if CARD else {"RAIDLLM_GPU": "pretend:" + ("4" if what == "card" else "1")} if what in ("card", "part") else {}
+    for i, n in enumerate("ABC"): device(n, i + 1, **cap, **(card if n == "B" else {}))
+    gather(3); print(f"3 devices ready after {time.monotonic() - T0:.1f}s:", [(d.name, round(d.ms, 1), d.cap) + ((round(d.fms, 1), d.fast) if d.fast else ()) for d in h.spares], flush=True)
     h.begin(); print("layout", layout(), "direct", [d.direct for d in h.devs], flush=True)
-    ids = prompt("Write an essay about markets.", 40)
+    ids = prompt("Write an essay about markets.", 8 if what in ("card", "part") else 40)
     if what == "speed":
         for mode, k in (("plain", 0), ("pipe", 3)):
             n = s = 0
             for q in ("Write a short email asking a landlord to fix a leaking roof.", "Describe how vaccines train the immune system.",
                       "Write an SQL query that lists the five customers with the highest total orders, and explain it."):
                 o = h.generate(prompt(q), 40, mode=mode, k=k, eos=-1); n += len(o); s += h.lane.t_end - h.lane.t_first
-            print(json.dumps(dict(mode=mode, tok_s=round(n / s, 2))), flush=True)
+            st = h.lane.stats; print(json.dumps(dict(mode=mode, tok_s=round(n / s, 2), guesses_right=round(st["accepted"] / max(st["guessed"], 1), 2))), flush=True)
+        t = time.monotonic(); long = prompt("What is that?", 180); h.generate(long, 1, eos=-1); print(json.dumps(dict(reading_tok_s=round(len(long) / (h.lane.t_first - t)))), flush=True)
     elif what in ("many", "manykill"):
         qs = ["Write a short email asking a landlord to fix a leaking roof.", "Describe how vaccines train the immune system.", "Explain what a RAID array is.", "Tell a story about a lost dog in Lagos.",
               "How do I cook jollof rice?", "Why is the sky blue?", "Give tips for a job interview.", "Describe a morning at a market."]
         n, ps = int(os.environ.get("WORDS", 24)), [prompt(q, i % 3 * 6) for i, q in enumerate(qs[:len(h.lanes)])]; tastes = [None if i % 2 else (0.8, i) for i in range(len(ps))]
         def together(k, hook=lambda: None):
             for l in h.lanes: l.clear()
-            ls = [h.ask(ps[i], n, who=i, taste=tastes[i], eos=-1) for i in range(k)]; assert h.ask(ps[0], n) is None or k < len(h.lanes), "more than there is room for"
+            ls = [h.ask(ps[i], n, who=i, taste=tastes[i], eos=-1, mode=os.environ.get("GUESS", "pipe")) for i in range(k)]; assert h.ask(ps[0], n) is None or k < len(h.lanes), "more than there is room for"
             for l in h.lanes: l.on = l.on and l in ls
             t, log = time.monotonic(), []
             if os.environ.get("TRACE"):
@@ -88,7 +102,7 @@ try:
             while any(l.on for l in ls): hook(); h.step()
             if log: h._send, h._take = send, take; print(*log[:int(os.environ["TRACE"])], sep="\n")
             t0 = max(l.t_first for l in ls); words = sum(sum(x > t0 for x in l.stamps) for l in ls); t1 = min(l.t_end for l in ls); all_ = sum(sum(t0 < x <= t1 for x in l.stamps) for l in ls)
-            return [l.out for l in ls], dict(chats=k, words_s_together=round(all_ / max(t1 - t0, 1e-6), 2), each=round(all_ / max(t1 - t0, 1e-6) / k, 2), last_first_word=round(t0 - t, 2), whole=round(time.monotonic() - t, 1))
+            return [l.out for l in ls], dict(chats=k, words_s_together=round(all_ / max(t1 - t0, 1e-6), 2), each=round(all_ / max(t1 - t0, 1e-6) / k, 2), last_first_word=round(t0 - t, 2), guesses_right=round(sum(l.stats["accepted"] for l in ls) / max(sum(l.stats["guessed"] for l in ls), 1), 2), whole=round(time.monotonic() - t, 1))
         ref = [h.generate(p, n, eos=-1, mode="plain", taste=ta) for p, ta in zip(ps, tastes)] if not os.environ.get("FAST") else None
         if what == "many":
             for k in [int(x) for x in os.environ.get("CHATS", "1 2 4 8").split() if int(x) <= len(ps)]:
@@ -128,7 +142,7 @@ try:
         N, st = 24, {}
         ref = h.generate(ids, N, mode="plain", eos=-1)
         for l in h.lanes: l.clear()
-        victims = [h.devs[1].name] if what in ("freeze", "kill", "relay") else [h.devs[0].name, h.devs[1].name] if what == "two" else [h.devs[2].name]
+        victims = ["B"] if what in ("card", "part") else [h.devs[1].name] if what in ("freeze", "kill", "relay") else [h.devs[0].name, h.devs[1].name] if what == "two" else [h.devs[2].name]
         n0 = len(ids)
         def hook(h):
             n = len(h.lane.T) - len(ids)
@@ -145,6 +159,11 @@ try:
         print(json.dumps(dict(scenario=what, same_output=out == ref, longest_pause=round(max(gaps), 2), layout=layout())), flush=True)
         for e in h.events: print("  event", json.dumps(rnd(e)), flush=True)
         print("  memory bit-exact:", h.kv_hashes(n0) == st["hash"], flush=True)
+        if what in ("card", "part"):
+            assert out[:7] == ref[:7] and h.events[0]["from_mirror"] >= len(ids), "the copy was not used"
+            device("D", 2, **card); end = time.monotonic() + 60
+            while not any(d.name == "D" for d in h.devs) and time.monotonic() < end: h.idle(); time.sleep(.02)
+            print("  another card arrived:", layout(), "idle:", [d.name for d in h.spares], "memory bit-exact:", h.kv_hashes(n0) == st["hash"], flush=True)
         if what == "end":
             end = time.monotonic() + 30
             while not any(e["kind"] == "shift" for e in h.events) and time.monotonic() < end: h.idle(); time.sleep(.02)

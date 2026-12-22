@@ -15,6 +15,7 @@ to bfloat16 after every layer and before entering the KV cache, so where the
 model is cut does not change the result, and KV moves losslessly.
 """
 import json, os, time
+from itertools import groupby
 import torch, torch.nn.functional as F
 import numpy as np
 
@@ -114,15 +115,17 @@ def block(at, asked, most):
 
 
 class Slice:
-    """Layers [lo, hi), able to grow or shrink while a conversation is live."""
+    """Layers [lo, hi), able to grow or shrink while a conversation is live.
+    The first `fast` of them go to the graphics card, if there is one."""
 
-    def __init__(self, path, lo, hi, ctx=2048, dtype=DT, budget=None, pool=None, lanes=1):
+    def __init__(self, path, lo, hi, ctx=2048, dtype=DT, budget=None, pool=None, lanes=1, card=None, fast=0):
         self.cfg, self.ctx, self.dt, self.size = Config(path), ctx, dtype, ctx * lanes
         c = self.cfg
         inv = 1.0 / (c.theta ** (torch.arange(0, c.hd, 2).float() / c.hd))
         ang = torch.outer(torch.arange(ctx).float(), inv)
         self.cos, self.sin = torch.cat([ang, ang], -1).cos(), torch.cat([ang, ang], -1).sin()
         self.w, self.kv, self.pool, self.seen = {}, {}, None, None
+        self.card, self.fast, self.on = card, fast, {}            # on: the card a layer is on, or None
         if c.experts:                         # pool: who works out the experts
             self.pool = pool or experts.Local(experts.Store(path, c, budget))
         self.tags = torch.full((self.size,), -1, dtype=torch.int32)
@@ -138,33 +141,62 @@ class Slice:
                     w.update({k: f.get(k).float() for k in ("n1", "n2", "qn", "kn", "router") if k in f.meta})
                     if "router" in w:         # precise enough that company does not matter
                         w["router"] = w["router"].double()
-                    self.w[i] = w
+                self.w[i], self.on[i] = self._place(w)
                 if self.pool:
                     self.pool.load([i])
+
+    def _place(self, w):
+        if self.card and sum(c is not None for c in self.on.values()) < self.fast:
+            try:
+                return self.card.layer(w), self.card
+            except RuntimeError:              # something else took its memory
+                self.card.tidy()
+                self.fast = sum(c is not None for c in self.on.values())
+        return w, None
+
+    def settle(self):
+        """Move layers to the card when others have left it."""
+        for i in sorted(self.w) if self.card else ():
+            if self.on[i] is None:
+                self.w[i], self.on[i] = self._place(self.w[i])
+                if self.on[i] is None:
+                    break
+                if i in self.kv:
+                    self.kv[i] = self.kv[i].to(self.card.dev, DT)
 
     def ensure_kv(self, layers):
         c = self.cfg
         for i in layers:
             if i not in self.kv:
-                self.kv[i] = torch.zeros(2, c.kvh, self.size, c.hd, dtype=self.dt)
+                on = self.on.get(i)
+                self.kv[i] = torch.zeros(2, c.kvh, self.size, c.hd, dtype=DT if on else self.dt, device=on.dev if on else None)
+
+    def peek(self, layers, p, n):
+        """The memory of n words from place p on, as it travels: (layer, 2, heads, n, size)."""
+        return torch.cat([torch.stack([self.kv[i][:, :, p:p + n] for i in same]).to("cpu", DT)
+                          for _, same in groupby(layers, key=lambda i: self.kv[i].device)])
 
     def resize(self, size):
         """Room for another number of words. Forgets the ones it had."""
         self.size, self.tags = size, torch.full((size,), -1, dtype=torch.int32)
         self.kv.clear()
+        if self.card:
+            self.card.tidy()
 
     def drop(self, layers):
         for i in layers:
             if self.w.pop(i, None) and self.pool:
                 self.pool.drop(i)
             self.kv.pop(i, None)
+            self.on.pop(i, None)
+        if self.card and layers:
+            self.card.tidy()
 
-    def _rot(self, x, at):
-        """at: where in its conversation each word is."""
-        cos, sin = self.cos[at], self.sin[at]
+    @staticmethod
+    def _rot(x, cos, sin):
         x = x.float()
         a, b = x.chunk(2, -1)
-        return (x * cos + torch.cat([-b, a], -1) * sin).to(DT).to(self.dt)
+        return (x * cos + torch.cat([-b, a], -1) * sin).to(DT)
 
     @torch.inference_mode()
     def forward(self, x, segs, layers=None):
@@ -175,7 +207,7 @@ class Slice:
         segs = [(segs, total)] if isinstance(segs, int) else segs
         layers = range(self.lo, self.hi) if layers is None else layers
         self.ensure_kv(layers)
-        x, at, parts, r = x.to(self.dt), [], [], 0
+        at, parts, r = [], [], 0
         for p, n in segs:
             base = p // self.ctx * self.ctx
             at += range(p - base, p - base + n)
@@ -187,15 +219,21 @@ class Slice:
                 j += k
             parts.append((r, r + n, base, p, n, cuts))
             r += n
+        here, cos, sin, on_cpu = 0, self.cos[at], self.sin[at], parts
         for i in layers:
-            w = self.w[i]
+            w, card = self.w[i], self.on[i]
+            if card is not here:              # from the processor to the card, or back
+                here, dev = card, card.dev if card else torch.device("cpu")
+                dt, kd = (torch.float32, DT) if card else (self.dt, self.dt)
+                x, co, si = x.to(dev, dt), cos.to(dev), sin.to(dev)
+                parts = [(*q, [(b, f, m, mask if mask is None else mask.to(dev)) for b, f, m, mask in cuts]) for *q, cuts in on_cpu]
             y = rms(x, w["n1"], c.eps)
             q = w["q"].multiply(y).view(total, c.h, c.hd)
             k = w["k"].multiply(y).view(total, c.kvh, c.hd)
             v = w["v"].multiply(y).view(total, c.kvh, c.hd).transpose(0, 1)
             if "qn" in w:                     # Qwen3 normalises queries and keys
                 q, k = rms(q, w["qn"], c.eps), rms(k, w["kn"], c.eps)
-            q, k, v = self._rot(q.transpose(0, 1), at), self._rot(k.transpose(0, 1), at), v.to(DT)
+            q, k, v = self._rot(q.transpose(0, 1), co, si).to(kd), self._rot(k.transpose(0, 1), co, si), v.to(DT)
             kv, a = self.kv[i], []
             for r, e, base, p, n, cuts in parts:
                 kv[0, :, p:p + n], kv[1, :, p:p + n] = k[:, r:e], v[:, r:e]
@@ -210,8 +248,8 @@ class Slice:
                 x = x + experts.mix(y, w["router"], c, i, self.pool, self.seen)
             else:
                 x = x + w["down"].multiply(F.silu(w["gate"].multiply(y)) * w["up"].multiply(y))
-            x = x.to(DT).to(self.dt)
-        return x.to(DT)
+            x = x.to(DT).to(dt)
+        return x.to("cpu", DT)
 
 
 def is_q4(path):
@@ -246,12 +284,14 @@ def best_dtype(path):
 class Ends:
     """Embedding, final norm and output layer. Only the main device has these."""
 
-    def __init__(self, path, dtype=None):
+    def __init__(self, path, dtype=None, card=None):
         self.cfg, self.dt = Config(path), dtype or (torch.float32 if is_q4(path) else best_dtype(path)[0])
         self.f = Weights(os.path.join(path, "head.safetensors"))
         self.norm = self.f.get("norm").float()
         self.out = matrix(self.f, "out" if "out.p" in self.f.meta or "out" in self.f.meta else "embed", self.dt)
-        self.rows = {}
+        self.rows, self.card = {}, card
+        if card:
+            self.out, self.norm = card.matrix(self.out), self.norm.to(card.dev)
 
     def embed(self, toks):
         new = [t for t in set(toks) if t not in self.rows]
@@ -269,6 +309,8 @@ class Ends:
 
     @torch.inference_mode()
     def logits(self, x):
+        if self.card:
+            return self.out.multiply(rms(x.to(self.card.dev), self.norm, self.cfg.eps)).cpu()
         return self.out.multiply(rms(x, self.norm, self.cfg.eps).to(self.dt)).float()
 
 
@@ -287,37 +329,69 @@ def choose(logits, taste, pos):
 
 
 class Drafter:
-    """Small whole model. Feeds itself only what changed since its last call."""
+    """Small whole model that guesses the next words, for several conversations at once.
+    They share its memory: each has a window of it, and when one is full it goes on
+    with the second half of the text. For a guess that is enough."""
 
-    def __init__(self, path, ctx=2048):
-        self.ends = Ends(path)
-        self.s = Slice(path, 0, self.ends.cfg.L, ctx, self.ends.dt)
-        self.fed = []
+    def __init__(self, path, ctx=2048, card=None):
+        self.ends = Ends(path, card=card)
+        self.s = Slice(path, 0, self.ends.cfg.L, ctx, self.ends.dt, card=card, fast=self.ends.cfg.L if card else 0)
+        self.size, self.sec = ctx, 0.0
+        self.seats(1)
 
-    def draft(self, toks, m, taste=None, tick=lambda: None):
-        """Continue `toks` by m tokens."""
-        common = 0
-        for a, b in zip(self.fed, toks):
-            if a != b:
-                break
-            common += 1
-        common = min(common, len(toks) - 1)
-        new, out = toks[common:], []
-        pos = common
-        self.fed = self.fed[:common]
-        while len(new) > 128:                 # a long text, in pieces so that we can be interrupted
-            self.s.forward(self.ends.embed(new[:128]), pos)
-            self.fed, pos, new = self.fed + new[:128], pos + 128, new[128:]
-            if tick():
-                return []
-        for _ in range(m):
-            x = self.s.forward(self.ends.embed(new), pos)
-            self.fed += new
-            pos += len(new)
-            t = choose(self.ends.logits(x[-1:])[0], taste, pos)
-            out.append(t)
-            new = [t]
-        return out
+    def seats(self, n):
+        """Divide the memory into n windows. Forgets what was in them."""
+        self.n, self.s.ctx = n, self.size // n
+        self.fed = [(0, [])] * n              # for each: where in the text its window starts, and the words in it
+
+    def takes(self, n):
+        """Seconds to guess a word for each of n conversations."""
+        return self.sec * (1 + 0.3 * (n - 1))
+
+    def _new(self, i, toks):
+        """What this window has to read before it can guess what follows toks: (from which place on, words)."""
+        room, (o, fed) = self.s.ctx, self.fed[i]
+        same = len(fed)
+        if fed != toks[o:o + same]:
+            same = next((k for k, (a, b) in enumerate(zip(fed, toks[o:])) if a != b), min(same, len(toks) - o))
+        if len(toks) - o > room - 16 or same <= 0 and o:
+            o, same = max(0, len(toks) - room // 2) if len(toks) > room - 16 else 0, 0
+        same = min(same, len(toks) - o - 1)
+        self.fed[i] = o, fed[:same] if same else []
+        return same, toks[o + same:]
+
+    def draft(self, asks, tick=lambda: None):
+        """asks: [(lane, its words, taste)]. Returns a guess for the next word of each,
+        or None for those whose text is still being read."""
+        if len(asks) > self.n or any(i >= self.n for i, _, _ in asks):
+            self.seats(max(i for i, _, _ in asks) + 1)
+        elif self.n > 1 and len(asks) == 1 and len(asks[0][1]) > self.s.ctx - 16 and asks[0][0] == 0:
+            self.seats(1)                     # alone again: all of it
+        out, now = {i: None for i, _, _ in asks}, []
+        for i, toks, taste in asks:
+            pos, new = self._new(i, toks)
+            while len(new) > 128:             # a long text, in pieces so that we can be interrupted
+                self.s.forward(self.ends.embed(new[:128]), i * self.s.ctx + pos)
+                self.fed[i][1].extend(new[:128])
+                pos, new = pos + 128, new[128:]
+                if tick():
+                    break
+            else:
+                now.append((i, pos, new, taste, len(toks)))
+        if now:
+            t0 = time.perf_counter()
+            x = self.s.forward(self.ends.embed([t for _, _, new, _, _ in now for t in new]), [(i * self.s.ctx + pos, len(new)) for i, pos, new, _, _ in now])
+            last, r = [], -1
+            for i, _, new, _, _ in now:
+                self.fed[i][1].extend(new)
+                r += len(new)
+                last.append(r)
+            for (i, _, _, taste, n), row in zip(now, self.ends.logits(x[last])):
+                out[i] = choose(row, taste, n)
+            if all(len(new) == 1 for _, _, new, _, _ in now):
+                sec = (time.perf_counter() - t0) / (1 + 0.3 * (len(now) - 1))
+                self.sec += (sec - self.sec) * (0.2 if self.sec else 1)
+        return [out[i] for i, _, _ in asks]
 
 
 def valid_prefix(tags, commit):
