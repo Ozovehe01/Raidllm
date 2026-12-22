@@ -14,11 +14,13 @@ expert's weights can do its work at any moment. That makes them ideal for RAID:
 Every expert's answer is rounded before it is added up, always in the same order.
 So it makes no difference to the result which computer did the work.
 """
-import hashlib, itertools, os, queue, secrets, threading, time
+import hashlib, itertools, mmap, os, queue, secrets, threading, time
 import numpy as np
 import torch
 
 from . import net
+
+PRIVATE = dict(flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) if hasattr(mmap, "MAP_PRIVATE") else {}      # Windows needs no flags
 
 STRIPE = 16                                   # experts per stripe
 DT = torch.bfloat16
@@ -57,7 +59,7 @@ class Store:
 
     def _read(self, layer, e):
         s, j = divmod(e, STRIPE)
-        box = np.empty(self.size, np.uint8)
+        box = np.frombuffer(mmap.mmap(-1, self.size, **PRIVATE), np.uint8)       # goes back to the system the moment we let go of it
         with open(stripe_file(self.path, layer, s), "rb", buffering=0) as f:
             f.seek(j * self.size)
             view, got = memoryview(box), 0
@@ -74,14 +76,23 @@ class Store:
                 return self.ram[layer, e]
             self.ram[layer, e] = box
             self.used += self.size
-            if self.budget and self.used > self.budget:
-                for k in list(self.ram):
-                    if (k[0], k[1] // STRIPE) not in self.pinned and k != (layer, e):
-                        del self.ram[k]
-                        self.used -= self.size
-                        if self.used <= self.budget:
-                            break
+            self._trim((layer, e))
             return box
+
+    def _trim(self, but=None):
+        if self.budget and self.used > self.budget:
+            for k in list(self.ram):
+                if (k[0], k[1] // STRIPE) not in self.pinned and k != but:
+                    del self.ram[k]
+                    self.used -= self.size
+                    if self.used <= self.budget:
+                        break
+
+    def allow(self, budget):
+        """From now on, no more than this many bytes."""
+        with self.lock:
+            self.budget = max(int(budget), 1)
+            self._trim()
 
     def get(self, layer, e):
         box = self.ram.get((layer, e))
@@ -157,16 +168,25 @@ class Shared:
         self.pace, self.trip, self.bad = 1e-3, {}, {}      # seconds per expert and word; per question
         self.hold, self.keep, self.order = [], [], threading.Event()
         self.run, self.first = secrets.token_hex(4), {}    # tells our numbers from those of an earlier session
+        self.layers, self.free, self.per = set(), 2e18, 0
         self.unwanted = lambda: False         # asked while waiting for a part that nobody has
         self.closed, self.stats = False, dict(here=0, asked=0, again=0)
         for f in (self._serve, self._give, self._tidy):
             threading.Thread(target=f, daemon=True).start()
 
+    def limit(self, free, per):
+        """free: bytes for the model on this computer. per: bytes for a layer without its experts."""
+        self.free, self.per = free, per
+        self.store.allow(free - max(2, len(self.layers)) * per)
+
     def load(self, layers):
-        pass                                  # the leader's orders say what we hold
+        """The leader's orders say which experts we hold. The layers themselves take some of the room."""
+        self.layers.update(layers)
+        self.limit(self.free, self.per)
 
     def drop(self, layer):
-        pass
+        self.layers.discard(layer)
+        self.limit(self.free, self.per)
 
     def close(self):
         self.closed = True

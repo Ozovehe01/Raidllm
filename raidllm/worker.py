@@ -301,8 +301,9 @@ class Session:
         self.log = torch.zeros(self.size, self.m.cfg.d, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
         if self.pool:                         # what this frees is for experts
-            self.room = int(max(0, self.free - 2 * dense_ram(self.m.cfg, self.size)))
-            self.pool.store.budget = max(self.room, 1)
+            per = dense_ram(self.m.cfg, self.size)
+            self.room = int(max(0, self.free - 2 * per))
+            self.pool.limit(self.free, per)
 
     def _ask(self):
         nxt = next(self.plan, None)
@@ -359,6 +360,7 @@ class Session:
         store = experts.Store(self.path, cfg, budget=max(self.room, 1))
         self.pool = experts.Shared(store, self.pid, self._route, lambda m: self.head.send(dict(m, mid=self.mid)), self.files,
                                    lambda p: self.peers.get(p) is not None and self.peers[p].closed)
+        self.pool.limit(free, per)
         self.m = Slice(self.path, 0, 0, self.ctx, torch.float32, pool=self.pool, lanes=self.lanes)
         self.log = torch.zeros(self.size, cfg.d, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
