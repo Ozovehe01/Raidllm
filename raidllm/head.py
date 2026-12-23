@@ -14,7 +14,7 @@ from itertools import permutations
 from . import cards, experts, fetch, net
 from .worker import runs
 from .succession import spare
-from .model import BLOCK, Drafter, Ends, best_dtype, block, choose
+from .model import BLOCK, Drafter, Ends, block, choose
 
 CHUNK, SIP = 4 * BLOCK, BLOCK                 # words read at once: alone, and while others get answers
 
@@ -57,7 +57,7 @@ class Dev:
         self.id, self.conn, self.name, self.addr, self.uid = id, conn, name, (ip, port), uid
         self.lo = self.hi = 0
         self.ms, self.cap, self.info = 1.0, 0, info       # ms: for a layer on its processor
-        self.fast, self.fms = 0, 0.0                      # layers that fit on its graphics card, and ms for one there
+        self.fast, self.fms, self.more = 0, 0.0, 0.0      # layers that fit on its graphics card, ms for one there, and what one more word adds
         self.links, self.progress, self.failed, self.direct = set(), None, None, True
         self.seen, self.gap, self.gone = time.monotonic(), 0.0, False
         self.keep_log, self.last = False, {}
@@ -402,7 +402,7 @@ class Head:
             m = dict(t="state", term=self.term, gen=self.gen, leader=self.uid, many=self.many, lanes=news)
             if full:
                 m.update(epoch=self.epoch, mid=self.mid, model=self.model, ctx=self.ctx, count=len(self.lanes), nid=self.nid,
-                         layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms, fast=d.fast, fms=d.fms,
+                         layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms, fast=d.fast, fms=d.fms, more=d.more,
                                       keep_log=d.keep_log, addr=d.addr, room=d.room, dense=d.dense, size=d.size,
                                       fit=d.fit, guards=[(h.id, lo, hi) for h, lo, hi in self.guards.get(d.id, ())])
                                  for d in self.devs + [d for d in self.spares if d.fit is None and not self.is_dead(d)]])
@@ -438,7 +438,7 @@ class Head:
                 name = self.door.name if x["uid"] == self.uid else self.names.get(x["uid"], x["name"])
                 d = Dev(x["id"], _Gone(), name, 0, {}, x["uid"])
                 d.lo, d.hi, d.cap, d.ms, d.gone = x["lo"], x["hi"], x["cap"], x["ms"], True
-                d.fast, d.fms = x["fast"], x["fms"]
+                d.fast, d.fms, d.more = x["fast"], x["fms"], x.get("more", 0.0)
             else:
                 k = d.kept
                 d.experts({**x, **k.get("experts", {})})
@@ -491,15 +491,14 @@ class Head:
 
     def _own(self, entry):
         """What only the leader has: the first and last step, and the model that guesses.
-        On the graphics card if it has room to spare, because there guessing pays most."""
+        On the graphics card if it has room to spare. The guesser is small and reads word
+        by word, so the processor may well be the faster place for it."""
         guesser, card = fetch.folder(entry["guesser"]), cards.find()
-        if card and card.free() > 1.3 * fetch.head_ram(entry, self.ctx):
-            card = cards.trial(guesser, best_dtype(guesser)[1])[0]
-        else:
+        if card and card.free() < 1.3 * fetch.head_ram(entry, self.ctx):
             card = None
         self.ends = Ends(self.target, card=card)
         self._know_experts()
-        self.drafter = Drafter(guesser, self.ctx, card)
+        self.drafter = Drafter(guesser, self.ctx, card and cards.trial(guesser, 1)[0])
         for _ in range(3):
             self.drafter.draft([(0, [1, 2, 3], None)])        # how long does a guess take?
 
@@ -593,7 +592,7 @@ class Head:
             if x and kept and kept["mid"] == self.mid:      # it followed us here, layers and memory included
                 d = conn.dev = Dev(x["id"], conn, name, msg["port"], info, uid)
                 d.lo, d.hi, d.cap, d.ms, d.keep_log, d.kept = x["lo"], x["hi"], x["cap"], x["ms"], x["keep_log"], kept
-                d.fast, d.fms = x["fast"], x["fms"]
+                d.fast, d.fms, d.more = x["fast"], x["fms"], x.get("more", 0.0)
                 conn.send(dict(t="welcome", id=d.id, term=self.term))
                 self.known[d.id] = d
             else:
@@ -671,7 +670,7 @@ class Head:
                 if self.current and msg["mid"] == self.current["mid"]:
                     if t == "ready":
                         d.ms, d.cap = max(msg["ms"], 0.01), msg["cap"]
-                        d.fast, d.fms = msg.get("fast", 0), msg.get("fms", 0.0)
+                        d.fast, d.fms, d.more = msg.get("fast", 0), msg.get("fms", 0.0), msg.get("more", 0.0)
                         d.experts(msg)
                         d.every = self.every
                     if not d.cap:
@@ -1057,7 +1056,7 @@ class Head:
         memory. What the copies lack is worked out again, for each lane."""
         commit, chain = self._commit(), [dict(to=a.id, lo=lo, hi=hi) for a, lo, hi in hs]
         for a, lo, hi in hs:
-            a.conn.send(dict(t="adopt", lo=lo, hi=hi, key=f"e{self.epoch}-{dead.id}-{lo}-{hi}", commit=commit))
+            a.conn.send(dict(t="adopt", lo=lo, hi=hi, key=f"e{self.epoch}-{dead.id}-{lo}-{hi}", commit=commit, epoch=self.epoch))
         got = self._wait("adopt", [a.id for a, _, _ in hs])
         ev.update(load=max(x["load"] for x in got.values()), copy=max(x["copy"] for x in got.values()))
         have = {l.i: min(x["have"].get(str(l.i), 0) for x in got.values()) for l in self.lanes if l.C}
@@ -1400,7 +1399,7 @@ class Head:
         being answered. A guess is right only sometimes, makes a frame a little longer,
         and while the leader guesses, others may wait for it."""
         D, slow = len(self.devs), max(self.devs, key=lambda d: took(d.n, d))
-        extra = 0.14 if slow.n > on_card(slow) else 0.02      # what one more word in a frame costs, compared to the first (measured)
+        extra = 0.14 if slow.n > on_card(slow) else slow.more or 0.05      # what one more word in a frame costs, compared to the first (measured)
         first = took(slow.n, slow) / 1000 / (1 + 3 * extra)   # it was measured with four words
         wait = 0.5 * self.drafter.takes(chats) if chats >= D else 0
 

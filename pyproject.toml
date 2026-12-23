@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "raidllm"
-version = "0.8.0"
+version = "0.8.1"
 description = "Run one language model across your own devices, and survive losing one mid-answer."
 readme = "README.md"
 license = { file = "LICENSE" }
 authors = [{ name = "Abdulrahman Musa" }, { name = "Claude" }]
 requires-python = ">=3.10"
-dependencies = ["torch>=2.4", "numpy", "tokenizers>=0.20", "cryptography>=42", "psutil",
+dependencies = ["torch>=2.5", "numpy", "tokenizers>=0.20", "cryptography>=42", "psutil",
                 "numba>=0.60", "llvmlite", "safetensors>=0.4", "spake2>=0.9"]
 
 [project.scripts]

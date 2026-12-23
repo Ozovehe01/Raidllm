@@ -219,21 +219,23 @@ class Slice:
                 j += k
             parts.append((r, r + n, base, p, n, cuts))
             r += n
-        here, cos, sin, on_cpu = 0, self.cos[at], self.sin[at], parts
+        here, co, si, on_cpu, dt = 0, self.cos[at], self.sin[at], parts, self.dt
         for i in layers:
             w, card = self.w[i], self.on[i]
             if card is not here:              # from the processor to the card, or back
-                here, dev = card, card.dev if card else torch.device("cpu")
-                dt, kd = (torch.float32, DT) if card else (self.dt, self.dt)
-                x, co, si = x.to(dev, dt), cos.to(dev), sin.to(dev)
+                here, dev, turn = card, card.dev if card else torch.device("cpu"), card and card.turns(co, si, c)
+                x = x.to(dev, card.exact if card else dt)
                 parts = [(*q, [(b, f, m, mask if mask is None else mask.to(dev)) for b, f, m, mask in cuts]) for *q, cuts in on_cpu]
+            if card:
+                x = card.work(c, w, x, turn, self.kv[i], parts).to(DT).to(card.exact)
+                continue
             y = rms(x, w["n1"], c.eps)
             q = w["q"].multiply(y).view(total, c.h, c.hd)
             k = w["k"].multiply(y).view(total, c.kvh, c.hd)
             v = w["v"].multiply(y).view(total, c.kvh, c.hd).transpose(0, 1)
             if "qn" in w:                     # Qwen3 normalises queries and keys
                 q, k = rms(q, w["qn"], c.eps), rms(k, w["kn"], c.eps)
-            q, k, v = self._rot(q.transpose(0, 1), co, si).to(kd), self._rot(k.transpose(0, 1), co, si), v.to(DT)
+            q, k, v = self._rot(q.transpose(0, 1), co, si).to(dt), self._rot(k.transpose(0, 1), co, si), v.to(DT)
             kv, a = self.kv[i], []
             for r, e, base, p, n, cuts in parts:
                 kv[0, :, p:p + n], kv[1, :, p:p + n] = k[:, r:e], v[:, r:e]
@@ -310,7 +312,7 @@ class Ends:
     @torch.inference_mode()
     def logits(self, x):
         if self.card:
-            return self.out.multiply(rms(x.to(self.card.dev), self.norm, self.cfg.eps)).cpu()
+            return self.out.multiply(rms(x.to(self.card.dev), self.norm, self.cfg.eps)).cpu().float()
         return self.out.multiply(rms(x, self.norm, self.cfg.eps).to(self.dt)).float()
 
 

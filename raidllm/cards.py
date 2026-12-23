@@ -2,7 +2,9 @@
 
 Writing a word means reading all weights once, so it is the memory that sets the
 pace. The memory of a laptop delivers some 40 GB a second, the one on its
-graphics card 200 and more.
+graphics card 200 and more. That leaves a tenth of a millisecond for a layer, and
+starting a job on a card takes about a hundredth. So it matters how many jobs a layer
+is made of: work() below needs 15, where the plain way of writing it takes 55.
 
 The weights stay in 4 bits. PyTorch has the inner loop for that, for NVIDIA cards
 from the RTX 30 series on and for Apple's chips. No card is trusted blindly: it
@@ -52,7 +54,7 @@ class Plain:
         self.w = w
 
     def multiply(self, x):
-        return F.linear(x.to(self.w.dtype), self.w).float()
+        return F.linear(x.to(self.w.dtype), self.w)
 
 
 class Packed:
@@ -62,7 +64,17 @@ class Packed:
         self.kind, self.w, self.group, self.info = card.exact, w, group, info
 
     def multiply(self, x):
-        return torch._weight_int4pack_mm(x.to(self.kind).contiguous(), self.w, self.group, self.info).float()
+        return torch._weight_int4pack_mm(x.to(self.kind).contiguous(), self.w, self.group, self.info)
+
+
+class Beside:
+    """Matrices that read the same words but cannot be made into one."""
+
+    def __init__(self, ms):
+        self.ms = ms
+
+    def multiply(self, x):
+        return torch.cat([m.multiply(x.float()) for m in self.ms], -1).to(DT)
 
 
 class Card:
@@ -93,23 +105,26 @@ class Card:
         elif self.dev.type == "mps":
             torch.mps.empty_cache()
 
-    def matrix(self, m):
-        """A matrix of the model, moved to the card."""
+    def matrix(self, *ms):
+        """A matrix of the model, moved to the card; or several with the same input as one."""
         from . import q4
-        if self.pretend and not hasattr(m, "w"):
-            return m
-        if isinstance(m, q4.Q4o):
-            p, group = torch.from_numpy(m.p), 64
-            s, b = torch.from_numpy(m.sb).view(DT).float().view(len(p), -1, 2).unbind(-1)
+        if self.pretend and not all(hasattr(m, "w") for m in ms):
+            return Beside(ms)
+        if len({type(m) for m in ms}) > 1:
+            return Beside([self.matrix(m) for m in ms])
+        if isinstance(ms[0], q4.Q4o):
+            p, group = torch.cat([torch.from_numpy(m.p) for m in ms]), 64
+            s, b = torch.cat([torch.from_numpy(m.sb).view(DT).float().view(len(m.p), -1, 2) for m in ms]).unbind(-1)
             zero = b + 8 * s                  # it counts from -8, the published form from 0
-        elif isinstance(m, q4.Q4):
-            p, s, group = torch.from_numpy(m.p), torch.from_numpy(m.s), 32
+        elif isinstance(ms[0], q4.Q4):
+            p, s, group = torch.cat([torch.from_numpy(m.p) for m in ms]), torch.cat([torch.from_numpy(m.s) for m in ms]), 32
             zero = torch.zeros_like(s)
         else:
-            return Plain(m.w.to(self.dev, DT))
+            return Plain(torch.cat([m.w for m in ms]).to(self.dev, DT))
         rows, cols = len(p), 2 * p.shape[1]
         if rows % 8 or cols % 32:
-            return Plain((q4.expand(p, s) if group == 32 else q4.expand64(p, torch.from_numpy(m.sb))).to(self.dev, DT))
+            return Plain(torch.cat([q4.expand(torch.from_numpy(m.p), torch.from_numpy(m.s)) if group == 32 else
+                                    q4.expand64(torch.from_numpy(m.p), torch.from_numpy(m.sb)) for m in ms]).to(self.dev, DT))
         v = p.to(self.dev).view(rows, -1, group // 2)
         v = torch.cat([v & 15, v >> 4], -1).view(rows, -1, 2)    # one number a byte, in the order of the matrix
         a, b = (v[..., 1], v[..., 0]) if self.flip else (v[..., 0], v[..., 1])
@@ -119,8 +134,47 @@ class Card:
         return Packed(self, w, group, info)
 
     def layer(self, w):
-        """All of a layer."""
-        return {k: v.to(self.dev) if isinstance(v, torch.Tensor) else self.matrix(v) for k, v in w.items()}
+        """All of a layer. What reads the same words becomes one matrix."""
+        out = {k: v.to(self.dev, self.exact) for k, v in w.items() if isinstance(v, torch.Tensor)}
+        return dict(out, qkv=self.matrix(w["q"], w["k"], w["v"]), o=self.matrix(w["o"]),
+                    gu=self.matrix(w["gate"], w["up"]), down=self.matrix(w["down"]))
+
+    def turns(self, cos, sin, c):
+        """The turn that tells a query and a key their place, for all heads side by side.
+        The values stand beside them and are turned by nothing."""
+        n, half = c.h + c.kvh, c.hd // 2
+        t = torch.stack([cos, torch.cat([-sin[:, :half], sin[:, half:]], -1)]).to(self.dev)[:, :, None].expand(2, -1, n, -1)
+        rest = torch.tensor([1.0, 0.0], device=self.dev).view(2, 1, 1, 1).expand(2, len(cos), c.kvh, c.hd)
+        return torch.cat([t, rest], 2).unbind(0)
+
+    def _short(self, f, *a):
+        """f(*a) in the short number format. An NVIDIA card converts while it writes, without another job."""
+        if self.dev.type == "cuda":
+            return f(*a, out=torch.empty(0, dtype=DT, device=self.dev))
+        return f(*a).to(DT)
+
+    def work(self, c, w, x, turn, kv, parts):
+        """One layer for the words x, in as few jobs as possible. parts: see Slice.forward."""
+        total, (co, si), one = len(x), turn, (c.hd,)
+        y = w["qkv"].multiply(F.rms_norm(x, (c.d,), w["n1"], c.eps)).view(total, c.h + 2 * c.kvh, c.hd)
+        if "qn" in w:                         # Qwen3 normalises queries and keys
+            q, k, v = y.split([c.h, c.kvh, c.kvh], 1)
+            y = torch.cat([F.rms_norm(q.contiguous(), one, w["qn"], c.eps), F.rms_norm(k.contiguous(), one, w["kn"], c.eps), v], 1)
+        y = self._short(torch.addcmul, y * co, y.roll(c.hd // 2, -1), si)
+        q, new = y[:, :c.h].transpose(0, 1), y[:, c.h:].reshape(total, 2, c.kvh, c.hd).permute(1, 2, 0, 3)
+        a, shared = [], c.h // c.kvh
+        for r, e, base, p, n, cuts in parts:
+            kv[:, :, p:p + n] = new[:, :, r:e]
+            K, V = kv[0, :, base:p + n], kv[1, :, base:p + n]
+            for b, f, m, mask in cuts:
+                k, v, own = K[None, :, :m], V[None, :, :m], shared > 1 and mask is None and self.dev.type != "mps"
+                if shared > 1 and not own:
+                    k, v = k.repeat_interleave(shared, 1), v.repeat_interleave(shared, 1)
+                y = F.scaled_dot_product_attention(q[None, :, b:f], k, v, attn_mask=mask, enable_gqa=own)[0]
+                a.append(y.transpose(0, 1).reshape(f - b, c.h * c.hd))
+        x = x + w["o"].multiply(a[0] if len(a) == 1 else torch.cat(a))
+        g, u = w["gu"].multiply(F.rms_norm(x, (c.d,), w["n2"], c.eps)).chunk(2, -1)
+        return x + w["down"].multiply(F.silu(g) * u)
 
     def check(self):
         """Does it multiply correctly? The order inside a byte is found out here."""
@@ -145,12 +199,8 @@ class Card:
                 self._rate = 8 * worker.speed()
                 return self._rate
             m = self.matrix(q4.Q4(torch.randint(0, 255, (8192, 2048), dtype=torch.uint8), torch.rand(8192, 128)))
-            x, ts = torch.randn(4, 4096), []
-            for _ in range(12):
-                t = time.perf_counter()
-                m.multiply(x.to(self.dev)).cpu()
-                ts.append(time.perf_counter() - t)
-            self._rate = 8192 * 4096 / sorted(ts)[5]
+            x = torch.randn(4, 4096)
+            self._rate = 8192 * 4096 / middle(lambda: m.multiply(x.to(self.dev)).cpu(), 12)
         return self._rate
 
     def about(self):
@@ -158,29 +208,37 @@ class Card:
         return dict(name=self.name, ram=self.free(), rate=self.rate, shared=self.shared)
 
 
-def trial(path, slow):
-    """Work out a real layer on the card. slow: seconds the processor needs for one.
-    Returns (card, seconds for a layer), or (None, 0) if the processor is the better choice."""
+def middle(f, n=7):
+    """Seconds f() takes, measured n times."""
+    ts = []
+    for _ in range(n):
+        t = time.perf_counter()
+        f()
+        ts.append(time.perf_counter() - t)
+    return sorted(ts)[n // 2]
+
+
+def trial(path, words=4):
+    """Work out a real layer on the card, for so many words at once. Returns (card, seconds for
+    a layer, what one more word costs compared to the first), or (None, 0, 0) if the
+    processor is the better choice."""
     from .model import Slice
-    card = find()
+    card, no = find(), (None, 0, 0)
     if not card:
-        return None, 0
+        return no
     try:
         a, b = Slice(path, 0, 1, 64, torch.float32), Slice(path, 0, 1, 64, torch.float32, card=card, fast=1)
         x = torch.randn(8, a.cfg.d, generator=torch.Generator().manual_seed(2)).to(DT)
         y, z = (m.forward(x, 0).float() - x.float() for m in (a, b))
         if not (y - z).norm() < 0.1 * y.norm():
-            return None, 0
-        ts = []
-        for _ in range(7):
-            t = time.perf_counter()
-            b.forward(x[:4], 8, [0] * 8)      # one transfer for several layers, as in real work
-            ts.append((time.perf_counter() - t) / 8)
-        sec = sorted(ts)[3]
+            return no
+        slow = middle(lambda: a.forward(x[:words], 8))
+        one, sec, eight = (middle(lambda: b.forward(x[:n], 8, [0] * 8)) / 8 for n in (1, words, 8))      # one transfer for several layers, as in real work
+        more = min(0.5, max(0.01, (eight / one - 1) / 7))
         if card.pretend:
             sec = slow / 8
-        return (card, sec) if sec < 0.8 * slow else (None, 0)
+        return (card, sec, more) if sec < 0.8 * slow else no
     except RuntimeError:                      # out of memory, or something it cannot do
-        return None, 0
+        return no
     finally:
         card.tidy()

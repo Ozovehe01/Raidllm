@@ -347,7 +347,7 @@ class Session:
         size = os.path.getsize(layer_file(self.path, 0)) * (2 if dt != DT and not is_q4(self.path) else 1)
         per = size + 2 * cfg.kvh * cfg.hd * self.size * (2 if dt == DT else 4)
         cap = int(min(cfg.L, usable(free_ram()) // per))
-        card, csec = cards.trial(self.path, sec)
+        card, csec, more = cards.trial(self.path)
         self.m = Slice(self.path, 0, 0, self.ctx, dt, lanes=self.lanes, card=card)
         self.lent = card.free() if card else 0
         self.m.fast = fast = min(cfg.L, self._on_card())
@@ -356,7 +356,7 @@ class Session:
             fast = min(fast, cap)
         self.log = torch.zeros(self.size, cfg.d, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
-        self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap, fast=fast, fms=csec * 1000))
+        self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap, fast=fast, fms=csec * 1000, more=more))
         self.say(f"Ready. Room for {cap} of {cfg.L} layers" + (f", {fast} of them on the graphics card ({card.name})." if fast else "."))
 
     def _on_card(self):
@@ -526,6 +526,7 @@ class Session:
         """Take over layers [lo, hi). Replies with how much of each lane the mirror gave."""
         t0 = time.perf_counter()
         lo, hi = msg["lo"], msg["hi"]
+        self.epoch = msg.get("epoch", self.epoch)     # from idle to work: what the copy lacks is worked out next
         self.m.load(range(lo, hi))
         t1 = time.perf_counter()
         self.m.ensure_kv(range(lo, hi))

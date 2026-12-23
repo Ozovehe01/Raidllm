@@ -28,6 +28,7 @@ def home(name):
         if os.path.exists(mine): os.symlink(mine, os.path.join(d, "catalog.json"))
     return d
 os.environ.update(RAIDLLM_HOME=home("main"), RAIDLLM_FIND_PORT=str(FIND), **({"RAIDLLM_NO_DIRECT": "1"} if what == "relay" else {}))
+if what in ("card", "part"): os.environ.setdefault("RAIDLLM_LAT_MS", "3"); os.environ.setdefault("RAIDLLM_MBPS", "300")      # like Wi-Fi: so the copies lag a little behind
 CORES, CARD, LEAD = int(os.environ.get("CORES", 1)), os.environ.pop("CARD", ""), os.environ.pop("LEAD", "")
 ALL = sorted(os.sched_getaffinity(0))
 def pin(i):
@@ -160,7 +161,7 @@ try:
         for e in h.events: print("  event", json.dumps(rnd(e)), flush=True)
         print("  memory bit-exact:", h.kv_hashes(n0) == st["hash"], flush=True)
         if what in ("card", "part"):
-            assert out[:7] == ref[:7] and h.events[0]["from_mirror"] >= len(ids), "the copy was not used"
+            assert out[:7] == ref[:7] and 0 < h.events[0]["from_mirror"] and h.events[0]["recover"] < 15, "the copy was not used, or it took too long"
             device("D", 2, **card); end = time.monotonic() + 60
             while not any(d.name == "D" for d in h.devs) and time.monotonic() < end: h.idle(); time.sleep(.02)
             print("  another card arrived:", layout(), "idle:", [d.name for d in h.spares], "memory bit-exact:", h.kv_hashes(n0) == st["hash"], flush=True)

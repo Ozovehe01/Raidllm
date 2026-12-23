@@ -56,7 +56,7 @@ def card(name):
     sys.path.insert(0, "/app")
     import torch
     from raidllm import cards, fetch, q4
-    from raidllm.model import Slice
+    from raidllm.model import Config, Slice
     torch.set_num_threads(CORES)
     q4.warmup(CORES)
     c, path = cards.find(), fetch.folder(name)
@@ -83,6 +83,40 @@ def card(name):
                 m.forward(x[:n], 96 if n < 32 else 0, [0, 1, 2, 3] * (4 if who == "card" else 1))
                 ts.append((time.perf_counter() - t) / (16 if who == "card" else 4) * 1000)
             out[f"{who}: ms a layer for {n}"] = round(sorted(ts)[len(ts) // 2], 3)
+    small = fetch.folder(fetch.CATALOG[name]["guesser"])
+    for who, on in (("processor", {}), ("card", dict(card=c, fast=99))):
+        m = Slice(small, 0, Config(small).L, 256, torch.float32, **on)
+        y = torch.randn(1, m.cfg.d).to(torch.bfloat16)
+        m.forward(y, 0)
+        out[f"{who}: ms for a guess"] = round(1000 * cards.middle(lambda: m.forward(y, 1)), 2)
+    out.update(jobs(c, a.cfg, b.w[0]))
+    return out
+
+
+def jobs(c, cfg, w):
+    """Milliseconds for the single jobs a layer is made of, and whether reading several
+    words with one attention job would give the same as reading them one by one."""
+    import torch, torch.nn.functional as F
+    from raidllm import cards
+    kind, h, hd, out = dict(device=c.dev, dtype=c.exact), cfg.h, cfg.hd, {}
+    x, kv = torch.randn(8, cfg.d, **kind), torch.randn(2, 1, h, 512, hd, **kind)
+    q, mask = torch.randn(1, h, 8, hd, **kind), torch.ones(8, 512, dtype=torch.bool, device=c.dev).tril(504)
+
+    def look(i, m, mask=None):
+        return F.scaled_dot_product_attention(q[:, :, i], kv[0][:, :, :m], kv[1][:, :, :m], attn_mask=mask)
+    single = lambda: [look(slice(i, i + 1), 505 + i) for i in range(8)]
+    for what, f in (("adding", lambda: x[:1] + x[:1]), ("normalising", lambda: F.rms_norm(x[:1], (cfg.d,), w["n1"], cfg.eps)), ("a small matrix", lambda: w["o"].multiply(x[:1])),
+                    ("the largest matrix", lambda: w["qkv"].multiply(x[:1])), ("attention for 1", lambda: look(slice(0, 1), 505)), ("attention for 8, one by one", single),
+                    ("attention for 8 at once", lambda: look(slice(0, 8), 512, mask))):
+        def many():
+            for _ in range(50):
+                f()
+            torch.cuda.synchronize()
+        many()
+        out["job, ms: " + what] = round(20 * cards.middle(many), 4)
+    at_once = look(slice(0, 8), 512, mask)
+    out["at once the same as one by one"] = torch.equal(at_once, torch.cat(single(), 2))
+    out["at once the same with one mask"] = torch.equal(at_once, torch.cat([look(slice(i, i + 1), 512, mask[i:i + 1]) for i in range(8)], 2))
     return out
 
 
@@ -98,12 +132,26 @@ def laptops(title, name):
         return title, "too slow", round(time.time() - t), (e.stdout or b"").decode()
 
 
+def short(title, code, text):
+    """One line that fits on the screen of a phone."""
+    found = {}
+    for x in text.splitlines():
+        if x.startswith("{"):
+            x = json.loads(x)
+            found.update({{"plain": "word by word", "pipe": "guessing"}.get(x["mode"], x["mode"]): x["tok_s"]} if "mode" in x else {"reading": x["reading_tok_s"]} if "reading_tok_s" in x else
+                         {f"{x['chats']} chats": x["words_s_together"]} if "chats" in x else {"pause, s": x["longest_pause"]} if "longest_pause" in x else {})
+    return f"{title}\n   " + (", ".join(f"{k} {v}" for k, v in found.items()) or "nothing measured") + ("" if code == 0 else f"  FAILED ({code})")
+
+
 @app.local_entrypoint()
 def main(model="smollm2-1.7b", only=""):
     models.remote([model])
     print(json.dumps(card.remote(model), indent=1), flush=True)
     if only == "card":
         return
+    lines = []
     for title, code, sec, text in laptops.starmap([(t, model) for t in SETS if only in t]):
+        lines.append(short(title, code, text))
         print(f"\n=== {title} ({model}): exit {code}, {sec} s")
         print("\n".join(x[:300] for x in text.splitlines()[-14:]), flush=True)
+    print(f"\n=== In short, words a second ({model})\n" + "\n".join(lines), flush=True)

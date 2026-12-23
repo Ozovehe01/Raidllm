@@ -172,7 +172,21 @@ to improve, and raidllm works on each.
 | RTX 5060 in a laptop | [384](https://www.notebookcheck.net/Nvidia-GeForce-RTX-5060-Laptop-Benchmarks-and-Specs.934941.0.html) | 81 |
 
 These are ceilings worked out from the memory alone. On the processor, raidllm reaches a little
-under half of them, measured on a test machine. On cards it has not been measured yet.
+under half of them, measured on a test machine.
+
+On a real card, an NVIDIA L4 (300 GB a second, like a good gaming laptop), next to four cores of
+the same rented computer. Milliseconds for one layer of SmolLM2 1.7B:
+
+| Words read at once | Processor | Card | |
+|---|---|---|---|
+| 1 | 2.95 | 0.93 | 3 times faster |
+| 8 | 9.72 | 1.27 | 8 times |
+| 32 | 26.0 | 1.07 | 24 times |
+| 96 | 77.5 | 1.73 | 45 times |
+
+So long texts and several people gain the most. That a single word takes as long as 32 shows where
+the time went: not into reading memory, but into starting 55 small jobs on the card for every
+layer. Since 0.8.1 it is 15. How much faster that makes a single word has not been measured yet.
 
 Of the 36 layers of this model, a card with 8 GB holds all, with room for about four
 conversations. One with 6 GB holds all with a single conversation, one with 4 GB about 22. raidllm
@@ -190,7 +204,7 @@ half of the speed. With `/one` before choosing the model, one person has the who
 read for each word: Qwen3 30B with experts reads 1.9 GB, less than half of the 8B model.
 
 **Get more words out of one reading.** A second word in the same pass costs a processor only about
-14% more, and a card next to nothing. So a small model guesses the next words, and the large one
+14% more, a card about 5%. So a small model guesses the next words, and the large one
 checks several at once. Wrong guesses are thrown away: the answer is word for word the same. And
 the words of several people travel together. raidllm measures how long guessing takes and does it
 only when it pays.
@@ -199,7 +213,7 @@ Which cards work:
 
 | | |
 |---|---|
-| NVIDIA RTX 2050, RTX 30, 40 and 50 | yes, but not tried on a real one yet |
+| NVIDIA RTX 2050, RTX 30, 40 and 50 | yes. Tried on an L4, which is built like the RTX 40 |
 | Apple M1 and newer | yes, but not tried on a real one yet |
 | NVIDIA GTX, RTX 20 and older | the processor is used |
 | AMD and Intel | the processor is used |
@@ -366,15 +380,18 @@ load, for example after a loss.
 
 ## Limits
 
-Gone since the last version: it uses graphics cards, `/quit` on the main computer no longer ends the
-session for everyone, and guessing ahead works with several answers at once.
+Gone since version 0.7: it uses graphics cards, `/quit` on the main computer no longer ends the
+session for everyone, and guessing ahead works with several answers at once. Gone since 0.8.0: when a
+computer that did all the work was lost, the answer could stand still for five minutes.
 
 Still there:
 
 - **Not tried on real laptops yet.** Tested with SmolLM2 1.7B, Qwen3 8B and Qwen3 30B with
   experts, as separate processes on one Linux machine, takeovers also with a separate virtual
-  network for each. Not on Windows, on a Mac or over real Wi-Fi. The use of a card was tested with
-  a pretended one. The other models are checked against their published files but were not run.
+  network for each. Not on Windows, on a Mac or over real Wi-Fi. A real NVIDIA card was used in a
+  rented computer. That run found the five minutes mentioned above; since then only a pretended
+  card has been lost in tests. The other models are checked against their published files but were
+  not run.
 - Models made of experts do not use graphics cards.
 - New computers can only be paired while the original main computer is there, because only it
   keeps the list of who is trusted. Those already paired can come and go at any time.
