@@ -1,0 +1,120 @@
+"""How fast words come, with imitated devices on an imitated clock: the scheduling is the
+real one, only the calculating is replaced by its duration. Takes seconds, needs no model.
+usage: python tests/pace.py"""
+import heapq, multiprocessing, os, queue, random, sys, warnings
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+import torch
+warnings.filterwarnings("ignore", message="The given buffer")
+torch.set_num_threads(1)
+from raidllm import head, net
+from raidllm.head import Head, Lane
+
+V = 251                                       # words are numbers below this, and each has one that follows it
+
+
+def follows(x): return (x * 7 + 13) % V
+
+
+class Clock:
+    """Time passes only when somebody waits or works."""
+
+    def __init__(s): s.now, s.events, s.n = 0.0, [], 0
+    def monotonic(s): return s.now
+    def sleep(s, x): s.till(s.now + x)
+    def at(s, t, f): s.n += 1; heapq.heappush(s.events, (t, s.n, f))
+    def till(s, t):
+        while s.events and s.events[0][0] <= t:
+            s.now, _, f = heapq.heappop(s.events); f()
+        s.now = max(s.now, t)
+
+
+class Inbox:
+    def __init__(s, c): s.c, s.q = c, []
+    def empty(s): s.c.till(s.c.now); return not s.q
+    def get(s, timeout=0):
+        end = s.c.now + timeout
+        while not s.q and s.c.events and s.c.events[0][0] <= end: s.c.till(s.c.events[0][0])
+        if s.q: return s.q.pop(0)
+        s.c.till(end); raise queue.Empty
+
+
+class Dev:
+    """layers: how many; ms: for one of them with four words at once, as it is measured; more: what one more word adds."""
+
+    def __init__(s, id, layers, ms, card, more): s.id, s.lo, s.hi, s.n, s.ms, s.cap, s.fast, s.fms, s.more, s.fit = id, 0, layers, layers, ms, layers, layers if card else 0, ms, more, None
+    def join(s, world, next): s.w, s.next, s.conn, s.jobs, s.works, s.gens = world, next, s, [], False, {}
+    def send(s, msg, x=None):
+        s.w.clock.at(s.w.clock.now + s.w.lat, lambda: s.got(msg, x))
+    def got(s, msg, x):
+        if msg["t"] == "cancel": s.gens.update({i: msg["gen"] for i in msg["lanes"]})
+        elif msg["t"] == "fwd": s.jobs.append((msg, x)); s.start()
+    def start(s):
+        while s.jobs and not s.works:
+            msg, x = s.jobs.pop(0)
+            if all(g < s.gens.get(p // s.w.h.ctx, 0) for p, _, g, _ in msg["segs"]): continue      # nobody wants it any more
+            words = sum(n for _, n, _, _ in msg["segs"]); s.works = True
+            first = s.n * s.ms / 1000 / (1 + 3 * s.more)
+            s.w.clock.at(s.w.clock.now + first * (1 + s.more * (words - 1)), lambda: s.done(msg, x))
+    def done(s, msg, x):
+        s.works = False
+        if s.next: s.next.w.clock.at(s.w.clock.now + s.w.lat, lambda: s.next.got(msg, x))
+        else:
+            r, rows = 0, []
+            for _, n, _, k in msg["segs"]: rows.append(x[r + n - k:r + n]); r += n
+            out = net.pack(torch.cat(rows)); s.w.clock.at(s.w.clock.now + s.w.lat, lambda: s.w.h.inq.q.append((dict(msg, at=s.w.clock.now), out)))
+        s.start()
+
+
+class World:
+    """devs: (layers, ms, card, more). guess: ms for a guess. right: how often one is right."""
+
+    def __init__(s, devs, lat=3, guess=4, right=.6, last=.5, lanes=1, seed=1):
+        s.clock, s.lat, s.right, s.dice, s.last = Clock(), lat / 1000, right, random.Random(seed), last / 1000
+        head.time = s.clock; h = s.h = Head.__new__(Head)
+        h.devs = [Dev(i, *d) for i, d in enumerate(devs)]; [d.join(s, n) for d, n in zip(h.devs, h.devs[1:] + [None])]
+        h.ctx, h.eos, h.gen, h.frame, h.epoch, h.flight, h.sent_at, h.spares = 1536, -1, 0, 0, 0, {}, 0, []
+        h.lanes = [Lane(i, h.ctx) for i in range(lanes)]; h.lane = h.lanes[0]; h.inq = Inbox(s.clock)
+        h._join_step = h._replicate = h._check = h.tick = lambda *a: None
+        h.ends = s; h.drafter = s; s.cfg = s; s.d = 1; s.sec = guess / 1000
+        h._fresh()
+    def embed(s, toks): return torch.tensor(toks, dtype=torch.float32).view(-1, 1)
+    def logits(s, x):
+        s.clock.sleep(s.last); y = torch.zeros(len(x), V); y[range(len(x)), [follows(int(a)) for a in x[:, 0]]] = 1; return y
+    def behind(s, i, toks): return 1
+    def takes(s, n): return s.sec * (1 + .3 * (n - 1))
+    def draft(s, asks, tick=None):
+        s.clock.sleep(s.takes(len(asks))); return [follows(t[-1]) if s.dice.random() < s.right else 250 - follows(t[-1]) for _, t, _ in asks]
+    def pace(s, chats=1, words=400, **kw):
+        """Words a second, all chats together."""
+        ls = [s.h.ask([5, 6, 7 + i], words, who=i, eos=-1, **kw) for i in range(chats)]
+        while any(l.on for l in ls): s.h.step()
+        for l in ls: assert all(b == follows(a) for a, b in zip(l.T[2:], l.T[3:])), "wrong words"
+        t0, t1 = max(l.t_first for l in ls), min(l.t_end for l in ls)
+        return sum(t0 < x <= t1 for l in ls for x in l.stamps) / (t1 - t0)
+
+
+def CARD(n, ms=.6): return n, ms, True, .1
+def CPU(n, ms=4): return n, ms * 1.42, False, .14
+
+
+CASES = [("a card in the leader", [CARD(24)], .05), ("a card, cable", [CARD(24)], .3), ("a card, Wi-Fi", [CARD(24)], 3), ("two cards, cable", [CARD(12)] * 2, .3), ("two cards, Wi-Fi", [CARD(12)] * 2, 3),
+         ("a card and a processor", [CARD(16), CPU(8)], 3), ("one processor", [CPU(24)], .05), ("three processors", [CPU(8)] * 3, 3)]
+
+
+def mean(a):
+    devs, lat, guess, right, chats, mode = a
+    return sum(World(devs, lat, guess, right, lanes=8, seed=i).pace(chats, 250, mode=mode) for i in range(3)) / 3
+
+
+if __name__ == "__main__":
+    print("words a second: word by word, and with guesses of which so many are right")
+    rows = [(title, devs, lat, guess, chats) for title, devs, lat in CASES for guess in (3, 8) for chats in (1, 2, 8)]
+    with multiprocessing.get_context("spawn").Pool(min(8, os.cpu_count())) as pool:
+        out = pool.map(mean, [(devs, lat, guess, right, chats, mode) for _, devs, lat, guess, chats in rows for right, mode in ((.5, "plain"), (.2, "pipe"), (.4, "pipe"), (.6, "pipe"), (.75, "pipe"))], 1)
+    speeds = {(t, g, c): out[5 * i:5 * i + 5] for i, (t, _, _, g, c) in enumerate(rows)}
+    for (t, g, c), (plain, *got) in speeds.items():
+        print(f"{t:23}{c} chat{'s' * (c > 1):1} {g} ms a guess: {plain:4.0f} | " + "  ".join(f"{r}: {x:.0f}" for r, x in zip(("20%", "40%", "60%", "75%"), got)))
+    worst = min(min(got) / plain for plain, *got in speeds.values())
+    print(f"in the worst case guessing costs {1 - worst:.0%}"); assert worst > .85, "guessing makes it slower"
+    one, card = (speeds[t, 3, 1][3] / speeds[t, 3, 1][0] for t in ("one processor", "a card in the leader"))
+    print(f"with 60% right, one processor alone gains {one - 1:.0%} and a card {card - 1:.0%}"); assert one > 1.25 and card > 1.15

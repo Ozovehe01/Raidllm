@@ -26,16 +26,17 @@ HOME = {"RAIDLLM_HOME": "/models"}
 GPU, CORES = "L4", 4                          # cores for each of the four processes: the leader and three laptops
 WIFI, CABLE = dict(RAIDLLM_LAT_MS="3", RAIDLLM_MBPS="300"), dict(RAIDLLM_LAT_MS="0.3", RAIDLLM_MBPS="940")
 
-# name: (what to run, settings). RAM is what is free on each laptop.
+# name: (what to run, settings). RAM is what is free on each laptop. Between the leader and a card
+# in the same computer there is no network, so no delay either.
 SETS = {
-    "no card, Wi-Fi":              ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", **WIFI)),
-    "one RTX with 4 GB, Wi-Fi":    ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="4", **WIFI)),
-    "one RTX with 8 GB, Wi-Fi":    ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="8", **WIFI)),
-    "leader has the 8 GB, Wi-Fi":  ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="7", LEAD="2", **WIFI)),
-    "leader has the 8 GB, cable":  ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="7", LEAD="2", **CABLE)),
-    "eight chats, no card":        ("many", dict(RAIDLLM_RAM_GB="8", LANES="8", CHATS="1 8", FAST="1", **WIFI)),
-    "eight chats, 8 GB":           ("many", dict(RAIDLLM_RAM_GB="8", LANES="8", CHATS="1 8", FAST="1", CARD="7", LEAD="2", **WIFI)),
-    "the card is lost":            ("card", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="8", **WIFI)),
+    "no card, Wi-Fi":             ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", **WIFI)),
+    "helper has 4 GB, Wi-Fi":     ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="4", **WIFI)),
+    "helper has 8 GB, Wi-Fi":     ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="8", **WIFI)),
+    "helper has 8 GB, cable":     ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="8", **CABLE)),
+    "leader has 8 GB":            ("speed", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="7", LEAD="2")),
+    "8 chats, no card, Wi-Fi":    ("many", dict(RAIDLLM_RAM_GB="8", LANES="8", CHATS="1 8", FAST="1", **WIFI)),
+    "8 chats, leader has 8 GB":   ("many", dict(RAIDLLM_RAM_GB="8", LANES="8", CHATS="1 8", FAST="1", CARD="7", LEAD="2")),
+    "the card is lost, Wi-Fi":    ("card", dict(LANES="2", RAIDLLM_RAM_GB="8", CARD="8", **WIFI)),
 }
 
 

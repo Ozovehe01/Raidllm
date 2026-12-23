@@ -11,6 +11,7 @@ usage: RAIDLLM_HOME=... [MODEL=qwen3-8b] python tests/cluster.py SCENARIO
   part     the same with a card that holds only some of the layers
   varied   answers with chance in them: the same with and without guessing ahead and after a loss; stopping; odds
   speed    tokens per second by mode
+  alone    the same with a single device
   many     LANES conversations at once: how fast together, and the same words as when each is alone (FAST=1: only how fast)
   manykill the same, and a device is killed while all of them are being answered
 On a computer with a real graphics card (see laptops.py):
@@ -75,16 +76,17 @@ signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped from outside"))      
 try:
     cap = {"RAIDLLM_RAM_GB": "1.75"} if what == "memory" else {}
     card = {"RAIDLLM_GPU": "", "RAIDLLM_GPU_GB": CARD} if CARD else {"RAIDLLM_GPU": "pretend:" + ("4" if what == "card" else "1")} if what in ("card", "part") else {}
-    for i, n in enumerate("ABC"): device(n, i + 1, **cap, **(card if n == "B" else {}))
-    gather(3); print(f"3 devices ready after {time.monotonic() - T0:.1f}s:", [(d.name, round(d.ms, 1), d.cap) + ((round(d.fms, 1), d.fast) if d.fast else ()) for d in h.spares], flush=True)
+    names = "B" if what == "alone" else "ABC"
+    for i, n in enumerate(names): device(n, i + 1, **cap, **(card if n == "B" else {}))
+    gather(len(names)); print(f"{len(names)} devices ready after {time.monotonic() - T0:.1f}s:", [(d.name, round(d.ms, 1), d.cap) + ((round(d.fms, 1), d.fast) if d.fast else ()) for d in h.spares], flush=True)
     h.begin(); print("layout", layout(), "direct", [d.direct for d in h.devs], flush=True)
     ids = prompt("Write an essay about markets.", 8 if what in ("card", "part") else 40)
-    if what == "speed":
-        for mode, k in (("plain", 0), ("pipe", 3)):
+    if what in ("speed", "alone"):
+        for mode in ("plain", "pipe"):
             n = s = 0
             for q in ("Write a short email asking a landlord to fix a leaking roof.", "Describe how vaccines train the immune system.",
                       "Write an SQL query that lists the five customers with the highest total orders, and explain it."):
-                o = h.generate(prompt(q), 40, mode=mode, k=k, eos=-1); n += len(o); s += h.lane.t_end - h.lane.t_first
+                o = h.generate(prompt(q), 40, mode=mode, eos=-1); n += len(o); s += h.lane.t_end - h.lane.t_first
             st = h.lane.stats; print(json.dumps(dict(mode=mode, tok_s=round(n / s, 2), guesses_right=round(st["accepted"] / max(st["guessed"], 1), 2))), flush=True)
         t = time.monotonic(); long = prompt("What is that?", 180); h.generate(long, 1, eos=-1); print(json.dumps(dict(reading_tok_s=round(len(long) / (h.lane.t_first - t)))), flush=True)
     elif what in ("many", "manykill"):

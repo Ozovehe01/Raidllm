@@ -346,6 +346,11 @@ class Drafter:
         self.n, self.s.ctx = n, self.size // n
         self.fed = [(0, [])] * n              # for each: where in the text its window starts, and the words in it
 
+    def behind(self, i, toks):
+        """How many words of this conversation it has not read yet."""
+        o, fed = self.fed[i] if i < self.n else (0, [])
+        return len(toks) - o - len(fed) if fed == toks[o:o + len(fed)] else len(toks)
+
     def takes(self, n):
         """Seconds to guess a word for each of n conversations."""
         return self.sec * (1 + 0.3 * (n - 1))

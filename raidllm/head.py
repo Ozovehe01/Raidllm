@@ -274,6 +274,7 @@ class Lane:
     def start(self, T, C, who, salt, goal, mode, k, eos, emit, taste, odds, said):
         self.T, self.C, self.who, self.salt, self.goal = T, C, who, salt, goal
         self.mode, self.k, self.eos, self.emit, self.taste, self.odds = mode, k, eos, emit, taste, [] if odds else None
+        self.plan = None                      # see Head._plan
         self.on, self.halt, self.begin, self.reused = True, False, len(T), len(C)
         self.asked = len(T) - said - 1        # up to here it is read in blocks; the rest was, or will be, written word by word
         self.stamps, self.stats, self.t_start = [], dict(chunks=0, misses=0, guessed=0, accepted=0), time.monotonic()
@@ -493,6 +494,7 @@ class Head:
         """What only the leader has: the first and last step, and the model that guesses.
         On the graphics card if it has room to spare. The guesser is small and reads word
         by word, so the processor may well be the faster place for it."""
+        self._fresh()
         guesser, card = fetch.folder(entry["guesser"]), cards.find()
         if card and card.free() < 1.3 * fetch.head_ram(entry, self.ctx):
             card = None
@@ -643,7 +645,7 @@ class Head:
             return
         d.heard()
         if t == "fwd":
-            self.inq.put((msg, buf))
+            self.inq.put((dict(msg, at=time.monotonic()), buf))
         elif t == "ack":
             msg["id"] = d.id
             d.last[msg["tag"]] = msg
@@ -1290,10 +1292,11 @@ class Head:
             self.recover()
 
     # ---- answering
-    def ask(self, prompt, max_new, who=None, salt=b"", mode="pipe", k=3, eos=None, emit=None, taste=None, odds=False, said=0):
+    def ask(self, prompt, max_new, who=None, salt=b"", mode="pipe", k=None, eos=None, emit=None, taste=None, odds=False, said=0):
         """Start an answer. Returns its lane, or None if all are in use.
         who: the conversation. mode: plain (no guessing) | pipe (send guesses without
         waiting, so that every device works at the same time). taste: see model.choose.
+        k: words in a frame of guesses, None: as is fastest.
         said: how many of the last words of the prompt are the start of this answer.
         odds: remember how sure the model was. Setting lane.halt ends it early."""
         free = [l for l in self.lanes if not l.on]
@@ -1335,6 +1338,8 @@ class Head:
     def _end(self, l):
         """The answer of this lane is over. Its memory stays."""
         self._cancel([l])
+        tried = l.stats["accepted"] + l.stats["misses"]
+        self.luck += (l.stats["accepted"] / max(1, tried) - self.luck) * min(0.5, tried / 100)
         l.on, l.halt, l.reading, l.used, l.t_end = False, False, None, time.monotonic(), time.monotonic()
         if len(l.T) > len(l.C) + 1 and len(l.T) == l.begin:     # stopped before the question was read
             l.T, l.begin = l.T[:len(l.C) + 1], len(l.C) + 1
@@ -1346,6 +1351,8 @@ class Head:
         """parts: [(lane, words, how many results are needed)]"""
         self.frame += 1
         toks = [t for _, ts, _ in parts for t in ts]
+        if not self.flight:                   # long frames say little: many words at once cost less each
+            self.timed = (self.frame, time.monotonic(), self._times(len(toks))[1]) if len(toks) <= 8 else None
         self.devs[0].conn.send(dict(t="fwd", epoch=self.epoch, id=self.frame,
                                     segs=[[l.at + l.sent, len(ts), l.gen, k] for l, ts, k in parts]), self.ends.embed(toks))
         self.flight[self.frame] = not any(k for *_, k in parts), {l.i for l, _, _ in parts}
@@ -1363,6 +1370,9 @@ class Head:
                 msg, buf = self.inq.get(timeout=max(0, min(0.02, end - time.monotonic())))
                 if msg["epoch"] == self.epoch and self.flight.pop(msg["id"], None):
                     self.sent_at = time.monotonic()
+                    if self.timed and self.timed[0] == msg["id"]:       # what the network adds. Sometimes a frame nobody
+                        lag = msg["at"] - self.timed[1] - self.timed[2]        # needs is still in the way, so the shorter times count more
+                        self.lag = lag if self.lag is None else self.lag + (0.3 if lag < self.lag else 0.03) * (lag - self.lag)
                     return msg["segs"], buf
             except queue.Empty:
                 self._check()
@@ -1394,24 +1404,87 @@ class Head:
                 return self._guess(busy, len(self.flight) - reading) or did
             did = True
 
+    def _times(self, n):
+        """Seconds for a frame of n words: on the slowest device, and on all of them one after the other."""
+        out = []
+        for d in self.devs:
+            more = 0.14 if d.n > on_card(d) else d.more or 0.05                # what one more word costs, compared to the first (measured)
+            out.append(took(d.n, d) / 1000 / (1 + 3 * more) * (1 + more * (n - 1)))      # it was measured with four words
+        return max(out), sum(out)
+
+    def _right(self, l):
+        """How often guesses for this conversation are right. At first, as often as for others.
+        The less is known, the more it hopes: who never tries does not find out."""
+        a, m = l.stats["accepted"], l.stats["misses"]
+        return min(0.95, (a + 6 * self.luck) / (a + m + 6) + 0.25 / math.sqrt(1 + a + m))
+
+    def _fresh(self):
+        """What is measured while answers are written: seconds the network adds to a frame, seconds
+        for the last step, and how often guesses are right."""
+        self.lag, self.last, self.luck, self.timed = None, 0.001, 0.5, None
+
     def _worth(self, chats):
         """How many guesses to send along with each word when so many conversations are
         being answered. A guess is right only sometimes, makes a frame a little longer,
         and while the leader guesses, others may wait for it."""
-        D, slow = len(self.devs), max(self.devs, key=lambda d: took(d.n, d))
-        extra = 0.14 if slow.n > on_card(slow) else slow.more or 0.05      # what one more word in a frame costs, compared to the first (measured)
-        first = took(slow.n, slow) / 1000 / (1 + 3 * extra)   # it was measured with four words
-        wait = 0.5 * self.drafter.takes(chats) if chats >= D else 0
+        D, wait = len(self.devs), 0.5 * self.drafter.takes(chats) if chats >= len(self.devs) else 0
 
         def more(l):
             if l.mode == "plain":
                 return 0
-            p = (l.stats["accepted"] + 2) / (l.stats["accepted"] + l.stats["misses"] + 4)
+            p = self._right(l)
 
             def speed(g):
-                return sum(p ** i for i in range(g + 1)) / (D * first * (1 + extra * (chats / D * (1 + g) - 1)) + (g + 1) * wait * (g > 0))
+                return sum(p ** i for i in range(g + 1)) / (D * self._times(chats / D * (1 + g))[0] + (g + 1) * wait * (g > 0))
             return max(range(8), key=speed)
         return more
+
+    def _plan(self, l):
+        """The fastest way to guess for a single conversation: (how many guesses the next
+        word waits for, how many words make a frame that is sent on trust, how many frames
+        may be under way). See _one and _stream; tests/pace.py checks them."""
+        now = l.stats["accepted"], l.stats["misses"], self.epoch
+        if l.mode == "plain" or l.k:
+            return (0, 1, 1) if l.mode == "plain" else (0, l.k, len(self.devs) + 1)
+        if not l.plan or l.plan[0] != now:
+            p = self._right(l)
+            ways = [(self._one(g, p), (g, 1 + g, 1)) for g in range(8)]
+            ways += [(self._stream(k, f, p), (0, k, f)) for k in range(1, 6) for f in range(2, len(self.devs) + 2)]
+            l.plan = now, max(ways)[1]
+        return l.plan[1]
+
+    def _one(self, g, p):
+        """Words a second with one frame at a time, a word and g guesses. While it is away, the
+        guesses for the next one are made. They are of use only if all before them were right."""
+        away, guess, right = self._away(1 + g), self.drafter.takes(1), p ** (g + 1)
+        wait = right * max(0, (g + 1) * guess - away) + (1 - right) * (g * guess + self._midway(g + 1, away)) if g else 0
+        return sum(p ** i for i in range(g + 1)) / (away + wait)
+
+    def _stream(self, k, most, p):
+        """Words a second if the next word leaves at once and frames of k guesses follow it, so
+        that all devices work. After a wrong guess it starts again, and then the first device
+        may just have begun with a frame that nobody needs any more."""
+        away, first, ready = self._away(1), self._times(1)[0], k * self.drafter.takes(1)
+        if ready > away:                      # the first guesses would come too late
+            return 0
+        each = max(self._times(k)[0], ready)
+        start = max(first, ready)             # when the first device begins with the first guesses
+        begun = min(most - 1, 1 + int(max(0, away - start) / each))
+        late = max(0, start + (begun - 1) * each + self._times(k)[0] - away) if start < away else 0
+        late = max(late, self._midway(most * k, away))
+        full = max(0, away - most * each)     # as many as allowed are under way: wait for one to return
+        return 1 / (1 - p) / (away + late + each * p / (1 - p ** k) + full * p ** ((most - 1) * k + 1) / (1 - p ** (most * k)))
+
+    def _midway(self, n, away):
+        """Seconds until the leader, which began n guesses when it sent a frame, is done with the
+        one it is at when the results arrive."""
+        guess = self.drafter.takes(1)
+        return guess - away % guess if guess and away < n * guess else 0
+
+    def _away(self, n):
+        """Seconds until the results of a frame with n words are here and read."""
+        t = self._times(n)[1]
+        return max(0.3 * t, t + (self.lag or 0)) + self.last
 
     def _guess(self, busy, frames):
         """Guess the next word of everybody who has too few guesses, all in one go. If
@@ -1420,12 +1493,14 @@ class Head:
         more, few = self._worth(len(busy)), len(busy) < D        # few: devices have nothing to do
         room = [l for l in writers if l.mode != "plain" and len(l.T) + len(l.guess) < self.ctx - 8]
         ahead = {l.i: len(l.T) + len(l.guess) - l.sent for l in room}
+        if few:                               # the more devices are idle, the less sure a guess has to be
+            room = [l for l in room if self._right(l) > 0.65 * len(busy) / D]
         if few and frames < D + 1:
             for l in sorted(room, key=lambda l: l.turn):
-                if ahead[l.i] >= l.k:
+                if ahead[l.i] >= (l.k or 2):
                     self._send([(l, (l.T + l.guess)[l.sent:], ahead[l.i])])
                     return True
-        want = [l for l in room if ahead[l.i] < (max(1 + more(l), l.k) if few else 1 + more(l) if more(l) else 0)]
+        want = [l for l in room if ahead[l.i] < (max(1 + more(l), l.k or 2) if few else 1 + more(l) if more(l) else 0)]
         return bool(want) and self._draft(want)
 
     def _draft(self, ls):
@@ -1443,22 +1518,25 @@ class Head:
         return l, l.T[l.sent:l.sent + min(block(l.sent, l.asked, most), l.place - l.sent)], 0
 
     def _feed_one(self, l):
-        """Only one conversation: guess its next words, and send them on trust."""
-        D = len(self.devs)
+        """Only one conversation: guess its next words, and send them on trust if that pays."""
         if l.sent < l.place:
-            if len(self.flight) > 2 * D:      # few enough to stop soon
+            if len(self.flight) > 2 * len(self.devs):      # few enough to stop soon
                 return False
             self._send([self._read(l, CHUNK)])
             return True
-        full = len(l.T) + len(l.guess)
+        full, (g, k, most) = len(l.T) + len(l.guess), self._plan(l)
         pending, can = full - l.sent, l.mode != "plain" and full < self.ctx - 8
-        room, sure = len(self.flight) < (D + 1 if can else 1), l.sent == l.place and not l.guess
-        if sure or room and pending and (pending >= l.k or not self.flight):
+        if l.sent == l.place and not self.flight:             # the next word is certain. Do some guesses go with it?
+            go = pending > g or not can or not l.guess and self.drafter.behind(l.i, l.T) > 8
+        else:
+            go = len(self.flight) < most and pending >= k
+        if go:
             self._send([(l, (l.T + l.guess)[l.sent:], pending)])
-            return True
-        if room and can:
-            return self._draft([l])
-        return False
+        elif can and (g or most > 1) and (pending <= g or pending < k):
+            self._draft([l])
+        else:
+            return False
+        return True
 
     def _take(self, segs, buf):
         """Results came back: the next word for each conversation that was in the frame."""
@@ -1475,8 +1553,10 @@ class Head:
                 l.reading = (len(l.C), l.place) if left > 0 and l.place - l.reused > CHUNK else None
             row += k
         if use:
+            t0 = time.monotonic()
             scores = self.ends.logits(torch.cat([x for _, x in use])).split([len(x) for _, x in use])
             now = time.monotonic()
+            self.last += 0.1 * (now - t0 - self.last)
             for (l, _), rows in zip(use, scores):
                 self._words(l, rows, now)
         self._replicate()

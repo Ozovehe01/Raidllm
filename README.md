@@ -186,7 +186,17 @@ the same rented computer. Milliseconds for one layer of SmolLM2 1.7B:
 
 So long texts and several people gain the most. That a single word takes as long as 32 shows where
 the time went: not into reading memory, but into starting 55 small jobs on the card for every
-layer. Since 0.8.1 it is 15. How much faster that makes a single word has not been measured yet.
+layer. Since 0.8.1 it is 15.
+
+Whole answers with 0.8.1 on the same rented computer, SmolLM2 1.7B, words (tokens) a second:
+
+| | Without a card | One card with 8 GB |
+|---|---|---|
+| One person | 13, with guesses | 73 by cable, 51 over imitated Wi-Fi, both word by word |
+| Eight people, all together | 49 | 177 |
+
+When the computer with the card was lost in the middle of an answer, the others went on after
+2.3 seconds.
 
 Of the 36 layers of this model, a card with 8 GB holds all, with room for about four
 conversations. One with 6 GB holds all with a single conversation, one with 4 GB about 22. raidllm
@@ -206,8 +216,13 @@ read for each word: Qwen3 30B with experts reads 1.9 GB, less than half of the 8
 **Get more words out of one reading.** A second word in the same pass costs a processor only about
 14% more, a card about 5%. So a small model guesses the next words, and the large one
 checks several at once. Wrong guesses are thrown away: the answer is word for word the same. And
-the words of several people travel together. raidllm measures how long guessing takes and does it
-only when it pays.
+the words of several people travel together.
+
+Guessing can also cost time: on a single card, version 0.8.1 was 7 to 13% slower with it than
+without. Since 0.8.2 raidllm works out from the times it measures how many guesses pay, and whether
+to send them ahead or along with the next word. On a single processor that made answers 37 to 47%
+faster than word by word, where guessing had cost 7 to 12% before. On a real card the new way has
+not been measured yet; `tests/pace.py` imitates it.
 
 Which cards work:
 
@@ -389,9 +404,8 @@ Still there:
 - **Not tried on real laptops yet.** Tested with SmolLM2 1.7B, Qwen3 8B and Qwen3 30B with
   experts, as separate processes on one Linux machine, takeovers also with a separate virtual
   network for each. Not on Windows, on a Mac or over real Wi-Fi. A real NVIDIA card was used in a
-  rented computer. That run found the five minutes mentioned above; since then only a pretended
-  card has been lost in tests. The other models are checked against their published files but were
-  not run.
+  rented computer. That run found the five minutes mentioned above, and with 0.8.1 the same test
+  passed there. The other models are checked against their published files but were not run.
 - Models made of experts do not use graphics cards.
 - New computers can only be paired while the original main computer is there, because only it
   keeps the list of who is trusted. Those already paired can come and go at any time.
@@ -424,6 +438,10 @@ python tests/layout.py
 
 ```bash
 python tests/plan.py
+```
+
+```bash
+python tests/pace.py
 ```
 
 ```bash
