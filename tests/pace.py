@@ -68,8 +68,8 @@ class Dev:
 class World:
     """devs: (layers, ms, card, more). guess: ms for a guess. right: how often one is right."""
 
-    def __init__(s, devs, lat=3, guess=4, right=.6, last=.5, lanes=1, seed=1):
-        s.clock, s.lat, s.right, s.dice, s.last = Clock(), lat / 1000, right, random.Random(seed), last / 1000
+    def __init__(s, devs, lat=3, guess=4, right=.6, last=.5, lanes=1, seed=1, copies=False):
+        s.copies = copies; s.clock, s.lat, s.right, s.dice, s.last = Clock(), lat / 1000, right, random.Random(seed), last / 1000
         head.time = s.clock; h = s.h = Head.__new__(Head)
         h.devs = [Dev(i, *d) for i, d in enumerate(devs)]; [d.join(s, n) for d, n in zip(h.devs, h.devs[1:] + [None])]
         h.ctx, h.eos, h.gen, h.frame, h.epoch, h.flight, h.sent_at, h.spares = 1536, -1, 0, 0, 0, {}, 0, []
@@ -81,8 +81,10 @@ class World:
     def logits(s, x):
         s.clock.sleep(s.last); y = torch.zeros(len(x), V); y[range(len(x)), [follows(int(a)) for a in x[:, 0]]] = 1; return y
     def behind(s, i, toks): return 1
+    def echo(s, toks): return follows(toks[-1]) if s.copies else None
     def takes(s, n): return s.sec * (1 + .3 * (n - 1))
     def draft(s, asks, tick=None):
+        if s.copies: return [s.echo(t) for _, t, _ in asks]
         s.clock.sleep(s.takes(len(asks))); return [follows(t[-1]) if s.dice.random() < s.right else 250 - follows(t[-1]) for _, t, _ in asks]
     def pace(s, chats=1, words=400, **kw):
         """Words a second, all chats together."""
@@ -116,5 +118,8 @@ if __name__ == "__main__":
         print(f"{t:23}{c} chat{'s' * (c > 1):1} {g} ms a guess: {plain:4.0f} | " + "  ".join(f"{r}: {x:.0f}" for r, x in zip(("20%", "40%", "60%", "75%"), got)))
     worst = min(min(got) / plain for plain, *got in speeds.values())
     print(f"in the worst case guessing costs {1 - worst:.0%}"); assert worst > .85, "guessing makes it slower"
+    for t, devs, lat in CASES:
+        a, b = (World(devs, lat, 8, copies=c).pace(mode=m) for m, c in (("plain", False), ("pipe", True)))
+        print(f"copying, {t:23} {a:4.0f} | {b:.0f}"); assert b > 2 * a, "copying should be fast"
     one, card = (speeds[t, 3, 1][3] / speeds[t, 3, 1][0] for t in ("one processor", "a card in the leader"))
     print(f"with 60% right, one processor alone gains {one - 1:.0%} and a card {card - 1:.0%}"); assert one > 1.25 and card > 1.15

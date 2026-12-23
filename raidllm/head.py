@@ -274,7 +274,7 @@ class Lane:
     def start(self, T, C, who, salt, goal, mode, k, eos, emit, taste, odds, said):
         self.T, self.C, self.who, self.salt, self.goal = T, C, who, salt, goal
         self.mode, self.k, self.eos, self.emit, self.taste, self.odds = mode, k, eos, emit, taste, [] if odds else None
-        self.plan = None                      # see Head._plan
+        self.plan, self.copies = None, (-1, False)            # see Head._plan and Head._copies
         self.on, self.halt, self.begin, self.reused = True, False, len(T), len(C)
         self.asked = len(T) - said - 1        # up to here it is read in blocks; the rest was, or will be, written word by word
         self.stamps, self.stats, self.t_start = [], dict(chunks=0, misses=0, guessed=0, accepted=0), time.monotonic()
@@ -500,9 +500,14 @@ class Head:
             card = None
         self.ends = Ends(self.target, card=card)
         self._know_experts()
-        self.drafter = Drafter(guesser, self.ctx, card and cards.trial(guesser, 1)[0])
-        for _ in range(3):
-            self.drafter.draft([(0, [1, 2, 3], None)])        # how long does a guess take?
+        self.drafter = Drafter(guesser, self.ctx).timed()
+        card = card and cards.trial(guesser, 1)[0]
+        if card:
+            other = Drafter(guesser, self.ctx, card).timed()
+            if other.sec < self.drafter.sec:
+                self.drafter = other
+            del other
+            card.tidy()
 
     def _know_experts(self):
         c = self.ends.cfg
@@ -1416,7 +1421,13 @@ class Head:
         """How often guesses for this conversation are right. At first, as often as for others.
         The less is known, the more it hopes: who never tries does not find out."""
         a, m = l.stats["accepted"], l.stats["misses"]
-        return min(0.95, (a + 6 * self.luck) / (a + m + 6) + 0.25 / math.sqrt(1 + a + m))
+        return 0.95 if self._copies(l) else min(0.95, (a + 6 * self.luck) / (a + m + 6) + 0.25 / math.sqrt(1 + a + m))
+
+    def _copies(self, l):
+        """Does this answer repeat something that stands above? See Drafter.echo."""
+        if l.copies[0] != len(l.T):
+            l.copies = len(l.T), self.drafter.echo(l.T) is not None
+        return l.copies[1]
 
     def _fresh(self):
         """What is measured while answers are written: seconds the network adds to a frame, seconds
@@ -1443,42 +1454,42 @@ class Head:
         """The fastest way to guess for a single conversation: (how many guesses the next
         word waits for, how many words make a frame that is sent on trust, how many frames
         may be under way). See _one and _stream; tests/pace.py checks them."""
-        now = l.stats["accepted"], l.stats["misses"], self.epoch
         if l.mode == "plain" or l.k:
             return (0, 1, 1) if l.mode == "plain" else (0, l.k, len(self.devs) + 1)
+        now = l.stats["accepted"], l.stats["misses"], self.epoch, self._copies(l)
         if not l.plan or l.plan[0] != now:
-            p = self._right(l)
-            ways = [(self._one(g, p), (g, 1 + g, 1)) for g in range(8)]
-            ways += [(self._stream(k, f, p), (0, k, f)) for k in range(1, 6) for f in range(2, len(self.devs) + 2)]
+            p, guess = self._right(l), 0 if self._copies(l) else self.drafter.takes(1)
+            ways = [(self._one(g, p, guess), (g, 1 + g, 1)) for g in range(8 if guess else 16)]
+            ways += [(self._stream(k, f, p, guess), (0, k, f)) for k in range(1, 6) for f in range(2, len(self.devs) + 2)]
             l.plan = now, max(ways)[1]
         return l.plan[1]
 
-    def _one(self, g, p):
+    def _one(self, g, p, guess):
         """Words a second with one frame at a time, a word and g guesses. While it is away, the
         guesses for the next one are made. They are of use only if all before them were right."""
-        away, guess, right = self._away(1 + g), self.drafter.takes(1), p ** (g + 1)
-        wait = right * max(0, (g + 1) * guess - away) + (1 - right) * (g * guess + self._midway(g + 1, away)) if g else 0
+        away, right = self._away(1 + g), p ** (g + 1)
+        wait = right * max(0, (g + 1) * guess - away) + (1 - right) * (g * guess + self._midway(g + 1, away, guess)) if g else 0
         return sum(p ** i for i in range(g + 1)) / (away + wait)
 
-    def _stream(self, k, most, p):
+    def _stream(self, k, most, p, guess):
         """Words a second if the next word leaves at once and frames of k guesses follow it, so
         that all devices work. After a wrong guess it starts again, and then the first device
         may just have begun with a frame that nobody needs any more."""
-        away, first, ready = self._away(1), self._times(1)[0], k * self.drafter.takes(1)
+        away, first, ready = self._away(1), self._times(1)[0], k * guess
         if ready > away:                      # the first guesses would come too late
             return 0
         each = max(self._times(k)[0], ready)
         start = max(first, ready)             # when the first device begins with the first guesses
         begun = min(most - 1, 1 + int(max(0, away - start) / each))
         late = max(0, start + (begun - 1) * each + self._times(k)[0] - away) if start < away else 0
-        late = max(late, self._midway(most * k, away))
+        late = max(late, self._midway(most * k, away, guess))
         full = max(0, away - most * each)     # as many as allowed are under way: wait for one to return
         return 1 / (1 - p) / (away + late + each * p / (1 - p ** k) + full * p ** ((most - 1) * k + 1) / (1 - p ** (most * k)))
 
-    def _midway(self, n, away):
+    @staticmethod
+    def _midway(n, away, guess):
         """Seconds until the leader, which began n guesses when it sent a frame, is done with the
         one it is at when the results arrive."""
-        guess = self.drafter.takes(1)
         return guess - away % guess if guess and away < n * guess else 0
 
     def _away(self, n):

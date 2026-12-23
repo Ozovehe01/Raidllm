@@ -41,11 +41,12 @@ pin(0)
 import torch
 torch.set_num_threads(CORES)
 from tokenizers import Tokenizer
-from raidllm import fetch, pair, q4
+from raidllm import fetch, pair, q4, whole
 from raidllm.head import Head
 from raidllm.succession import Door
 MODEL = os.environ.get("MODEL", "smollm2-1.7b")
 q4.warmup(CORES)
+whole.prepare()
 tok = Tokenizer.from_file(fetch.folder(MODEL) + "/tokenizer.json").compile()
 trusted = pair.Trusted(); uid = trusted.d["cluster"]
 door = Door(uid, "Main", uid, trusted=trusted)
@@ -88,6 +89,9 @@ try:
                       "Write an SQL query that lists the five customers with the highest total orders, and explain it."):
                 o = h.generate(prompt(q), 40, mode=mode, eos=-1); n += len(o); s += h.lane.t_end - h.lane.t_first
             st = h.lane.stats; print(json.dumps(dict(mode=mode, tok_s=round(n / s, 2), guesses_right=round(st["accepted"] / max(st["guessed"], 1), 2))), flush=True)
+        text = "The library in Lokoja opened in 1995. It has twelve rooms and four thousand books. Students from three schools use it every week. Last year the roof was damaged by a storm, and the city paid for a new one."
+        a, b = (h.generate(prompt("Correct the spelling mistakes in this text and return all of it:\n" + text.replace("library", "libary")), 50, mode=m, eos=-1) for m in ("plain", "pipe"))
+        st = h.lane.stats; print(json.dumps(dict(mode="copying", same_words=a == b, tok_s=round(len(b) / (h.lane.t_end - h.lane.t_first), 2), guesses_right=round(st["accepted"] / max(st["guessed"], 1), 2))), flush=True)
         t = time.monotonic(); long = prompt("What is that?", 180); h.generate(long, 1, eos=-1); print(json.dumps(dict(reading_tok_s=round(len(long) / (h.lane.t_first - t)))), flush=True)
     elif what in ("many", "manykill"):
         qs = ["Write a short email asking a landlord to fix a leaking roof.", "Describe how vaccines train the immune system.", "Explain what a RAID array is.", "Tell a story about a lost dog in Lagos.",

@@ -221,13 +221,30 @@ read for each word: Qwen3 30B with experts reads 1.9 GB, less than half of the 8
 checks several at once. Wrong guesses are thrown away: the answer is word for word the same. And
 the words of several people travel together.
 
-Guessing can also cost time: on a single card, version 0.8.1 was 7 to 13% slower with it than
-without. Since 0.8.2 raidllm works out from the times it measures how many guesses pay, and whether
-to send them ahead or along with the next word. On a single processor that made answers 37 to 47%
-faster than word by word, where guessing had cost 7 to 12% before, and three laptops without a card
-66% faster. On the real card in the leader it decided not to guess at all: the card is so fast that
-the small model cannot keep ahead of it. So there guessing costs nothing now, but gains nothing
-either. `tests/pace.py` imitates all of this.
+Guessing can also cost time. raidllm works out from the times it measures how many guesses pay, and
+whether to send them ahead or along with the next word; if none pay, it does not guess.
+`tests/pace.py` imitates that. On the rented computer (0.8.2) three laptops without a card became 66%
+faster by guessing. With the card in the leader it made no guesses at all: one took too long compared
+to the card.
+
+Since 0.8.3 a guess costs less, in two ways:
+
+- **The small model is calculated in one go** instead of in some 200 steps. On our test computer with
+  four cores a guess took 25 ms before and takes 7 ms now.
+- **Copied text needs no small model.** When you have a letter corrected or a program changed, much of
+  the answer stands above already. If the last eight words (tokens) appeared before, raidllm guesses
+  that it goes on the same way. With fewer words in common the small model guesses better.
+
+Measured on that test computer without a card, SmolLM2 1.7B, words a second:
+
+| | Word by word | With guesses | Correcting a text |
+|---|---|---|---|
+| One device | 3.9 | 5.4 | 9.6 |
+| Three devices | 3.5 | 6.7 | 13.1 |
+
+How much 0.8.3 helps with a real card has not been measured yet. The first start after an update needs
+about 15 seconds to prepare the small model for your processor. That happens in the background and
+is kept in `~/.raidllm/compiled`.
 
 Which cards work:
 

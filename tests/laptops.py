@@ -56,8 +56,8 @@ def card(name):
     """Is it right, and how fast is one layer?"""
     sys.path.insert(0, "/app")
     import torch
-    from raidllm import cards, fetch, q4
-    from raidllm.model import Config, Slice
+    from raidllm import cards, fetch, q4, whole
+    from raidllm.model import Config, Drafter, Slice
     torch.set_num_threads(CORES)
     q4.warmup(CORES)
     c, path = cards.find(), fetch.folder(name)
@@ -90,6 +90,9 @@ def card(name):
         y = torch.randn(1, m.cfg.d).to(torch.bfloat16)
         m.forward(y, 0)
         out[f"{who}: ms for a guess"] = round(1000 * cards.middle(lambda: m.forward(y, 1)), 2)
+    whole.prepare()
+    d = Drafter(small, 256).timed()
+    out["processor in one go: ms for a guess"] = round(1000 * cards.middle(lambda: d.draft([(0, [1, 2, 3], None)])), 2)
     out.update(jobs(c, a.cfg, b.w[0]))
     return out
 
@@ -147,7 +150,8 @@ def short(title, code, text):
 @app.local_entrypoint()
 def main(model="smollm2-1.7b", only=""):
     models.remote([model])
-    print(json.dumps(card.remote(model), indent=1), flush=True)
+    found = card.remote(model)
+    print(json.dumps(found, indent=1), flush=True)
     if only == "card":
         return
     lines = []
@@ -156,3 +160,4 @@ def main(model="smollm2-1.7b", only=""):
         print(f"\n=== {title} ({model}): exit {code}, {sec} s")
         print("\n".join(x[:300] for x in text.splitlines()[-14:]), flush=True)
     print(f"\n=== In short, words a second ({model})\n" + "\n".join(lines), flush=True)
+    print("\n=== In short, milliseconds\n" + "\n".join(f"{k} {v}" for k, v in found.items() if "guess" in k or "for 1" in k or k.startswith("job") or k.startswith("at once")), flush=True)

@@ -5,6 +5,9 @@ the fly and multiplied as integers. The inner loop is compiled on each device
 for its own processor the first time it is used: with the 8-bit dot-product
 instructions that PCs have, or as portable vector code elsewhere.
 """
+import glob
+import hashlib
+import os
 import threading
 import numpy as np
 import torch
@@ -16,7 +19,36 @@ B = 32                                        # weights per scale
 CPU = threading.Lock()                        # one calculation at a time, each on every core
 
 
-@njit(parallel=True, fastmath=True, nogil=True)
+def _kept():
+    """The folder for what was compiled on this computer, or None. It goes with exactly this code."""
+    here, h = os.path.dirname(os.path.abspath(__file__)), hashlib.sha256()
+    try:
+        for f in ("q4.py", "whole.py"):
+            h.update(open(os.path.join(here, f), "rb").read())
+        d = os.path.join(os.environ.get("RAIDLLM_HOME") or os.path.expanduser("~/.raidllm"), "compiled", h.hexdigest()[:12])
+        os.makedirs(d, exist_ok=True)
+        return d if os.access(d, os.W_OK) else None
+    except OSError:
+        return None
+
+
+KEPT = _kept()
+if KEPT:
+    config.CACHE_DIR = KEPT
+FAST = dict(fastmath=True, nogil=True, cache=bool(KEPT))
+
+
+def sure(compiled):
+    """Call it, and again with nothing kept if that was damaged, as after a power cut."""
+    try:
+        return compiled()
+    except Exception:
+        for f in glob.glob(os.path.join(KEPT, "**", "*.nb*"), recursive=True) if KEPT else ():
+            os.remove(f)
+        return compiled()
+
+
+@njit(parallel=True, **FAST)
 def _compress(w, p, sc):
     R, C = w.shape
     for blk in prange((R + 15) // 16):
@@ -83,6 +115,27 @@ def _vec(t, vals):
     return ir.Constant(ir.VectorType(t, len(vals)), vals)
 
 
+def sums32(b, u, q):
+    """Eight partial sums of 32 products: u 0..15, q -127..127."""
+    V8i, V16s = ir.VectorType(I32, 8), ir.VectorType(ir.IntType(16), 16)
+
+    def call(name, ret, *a):
+        f = b.module.globals.get(name) or ir.Function(b.module, ir.FunctionType(ret, [x.type for x in a]), name)
+        return b.call(f, a)
+    if KIND == "vnni":
+        return call("llvm.x86.avx512.vpdpbusd.256", V8i, _vec(I32, [0] * 8), b.bitcast(u, V8i), b.bitcast(q, V8i))
+    if KIND == "avx2":                        # 15 * 127 * 2 cannot overflow 16 bits
+        two = call("llvm.x86.avx2.pmadd.ub.sw", V16s, u, q)
+        return call("llvm.x86.avx2.pmadd.wd", V8i, two, _vec(ir.IntType(16), [1] * 16))
+    parts = []
+    for k in (0, 16):
+        m, V = _vec(I32, list(range(k, k + 16))), ir.VectorType(I32, 16)
+        p = b.mul(b.zext(b.shuffle_vector(u, u, m), V), b.sext(b.shuffle_vector(q, q, m), V))
+        parts.append(b.add(b.shuffle_vector(p, p, _vec(I32, list(range(0, 16, 2)))),
+                           b.shuffle_vector(p, p, _vec(I32, list(range(1, 16, 2))))))
+    return b.add(*parts)
+
+
 def _kernel(N):
     """Dot products of one weight row with N inputs, accumulators in registers."""
     @intrinsic
@@ -109,32 +162,12 @@ def _kernel(N):
             nib = load(b.gep(w, [b.mul(g, I64(16))]), I8, 16)
             lo, hi = b.and_(nib, _vec(I8, [15] * 16)), b.lshr(nib, _vec(I8, [4] * 16))
             u = b.shuffle_vector(lo, hi, _vec(I32, list(range(32))))      # 0..15; the 8 is taken off at the end
-            V8i, V16s = ir.VectorType(I32, 8), ir.VectorType(ir.IntType(16), 16)
-
-            def call(name, ret, *a):
-                f = b.module.globals.get(name) or ir.Function(b.module, ir.FunctionType(ret, [x.type for x in a]), name)
-                return b.call(f, a)
-
-            def sums(q):
-                """Eight partial sums of 32 products."""
-                if KIND == "vnni":
-                    return call("llvm.x86.avx512.vpdpbusd.256", V8i, _vec(I32, [0] * 8), b.bitcast(u, V8i), b.bitcast(q, V8i))
-                if KIND == "avx2":            # 15 * 127 * 2 cannot overflow 16 bits
-                    two = call("llvm.x86.avx2.pmadd.ub.sw", V16s, u, q)
-                    return call("llvm.x86.avx2.pmadd.wd", V8i, two, _vec(ir.IntType(16), [1] * 16))
-                parts = []
-                for k in (0, 16):
-                    m, V = _vec(I32, list(range(k, k + 16))), ir.VectorType(I32, 16)
-                    p = b.mul(b.zext(b.shuffle_vector(u, u, m), V), b.sext(b.shuffle_vector(q, q, m), V))
-                    parts.append(b.add(b.shuffle_vector(p, p, _vec(I32, list(range(0, 16, 2)))),
-                                       b.shuffle_vector(p, p, _vec(I32, list(range(1, 16, 2))))))
-                return b.add(*parts)
             scale = b.load(b.gep(ws, [g]))
             new = []
             for n in range(N):
                 row = b.mul(I64(n), C)
                 q = load(b.gep(x, [b.add(row, b.mul(g, I64(32)))]), I8, 32)
-                t = b.sitofp(sums(q), V8f)
+                t = b.sitofp(sums32(b, u, q), V8f)
                 s = b.fmul(scale, b.load(b.gep(xs, [b.add(b.mul(I64(n), G), g)])), flags=fast)
                 new.append(b.fadd(acc[n], b.fmul(t, spread(s), flags=fast), flags=fast))
             nxt = b.add(g, I64(1))
@@ -169,7 +202,7 @@ def _at(typingctx, p, i):
 _dot1, _dot2, _dot3, _dot4 = (_kernel(n) for n in (1, 2, 3, 4))
 
 
-@njit(fastmath=True, nogil=True)
+@njit(**FAST)
 def _round_inputs(x, xq, xs, xc):
     for n in range(x.shape[0]):
         for g in range(x.shape[1] // 32):
@@ -188,7 +221,7 @@ def _round_inputs(x, xq, xs, xc):
             xc[n, g] = np.float32(8 * t) * s      # what storing 0..15 instead of -8..7 adds
 
 
-@njit(fastmath=True, nogil=True, inline="always")
+@njit(**FAST, inline="always")
 def _extra(ws, xc, r, n):
     t = np.float32(0)
     for g in range(ws.shape[1]):
@@ -196,7 +229,7 @@ def _extra(ws, xc, r, n):
     return t
 
 
-@njit(parallel=True, fastmath=True, nogil=True)
+@njit(parallel=True, **FAST)
 def _matmul(w, ws, xq, xs, xc, y):
     R, N, C = w.shape[0], xq.shape[0], xq.shape[1]
     G, BL = C // 32, 16
@@ -333,7 +366,7 @@ def _u16(typingctx, a):
     return types.CPointer(types.uint16)(types.intp), lambda ctx, b, sig, v: b.inttoptr(v[0], ir.IntType(16).as_pointer())
 
 
-@njit(fastmath=True, nogil=True)
+@njit(**FAST)
 def _round64(x, xq, xs, xc):
     for n in range(x.shape[0]):
         for g in range(x.shape[1] // 64):
@@ -352,7 +385,7 @@ def _round64(x, xq, xs, xc):
             xc[n, g] = np.float32(t) * s
 
 
-@njit(fastmath=True, nogil=True)
+@njit(**FAST)
 def _rows(w, sb, r0, r1, xq, xs, xc, y, y0):
     """Rows r0..r1 of one matrix times every input, into y[y0:]."""
     N, C, G, out = xq.shape[0], xq.shape[1], xs.shape[1], np.empty(4, np.float32)
@@ -372,13 +405,13 @@ def _rows(w, sb, r0, r1, xq, xs, xc, y, y0):
                 y[y0 + n + i, r] = out[i]
 
 
-@njit(parallel=True, fastmath=True, nogil=True)
+@njit(parallel=True, **FAST)
 def _matmul64(w, sb, R, xq, xs, xc, y):
     for blk in prange((R + 15) // 16):
         _rows(w, sb, blk * 16, min(R, blk * 16 + 16), xq, xs, xc, y, 0)
 
 
-@njit(parallel=True, fastmath=True, nogil=True)
+@njit(parallel=True, **FAST)
 def _experts(addr, off, ff, first, xq, xs, xc, y):
     """The expert stored at addr[j] works on inputs first[j]..first[j + 1]."""
     J, d, BL = len(addr), xq.shape[1], 32
@@ -472,5 +505,4 @@ def warm_experts():
 def warmup(threads):
     """Compile now, so the first token does not pay for it."""
     set_num_threads(min(threads, config.NUMBA_NUM_THREADS))
-    m = Q4(*compress(torch.randn(32, 64)))
-    m.multiply(torch.randn(5, 64))
+    sure(lambda: Q4(*compress(torch.randn(32, 64))).multiply(torch.randn(5, 64)))

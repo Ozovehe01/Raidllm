@@ -14,7 +14,7 @@ in bfloat16 or float32, whichever is faster on this device. Values are rounded
 to bfloat16 after every layer and before entering the KV cache, so where the
 model is cut does not change the result, and KV moves losslessly.
 """
-import json, os, time
+import json, os, threading, time
 from itertools import groupby
 import torch, torch.nn.functional as F
 import numpy as np
@@ -338,8 +338,25 @@ class Drafter:
     def __init__(self, path, ctx=2048, card=None):
         self.ends = Ends(path, card=card)
         self.s = Slice(path, 0, self.ends.cfg.L, ctx, self.ends.dt, card=card, fast=self.ends.cfg.L if card else 0)
-        self.size, self.sec = ctx, 0.0
+        self.size, self.sec, self.whole = ctx, 0.0, None
         self.seats(1)
+        if self.ends.dt == torch.float32 and is_q4(path):
+            from . import whole
+            if whole.Whole.fits(self.s, self.ends):
+                t = threading.Thread(target=self._hurry, args=(whole,), daemon=True)
+                t.start()
+                t.join(1)                     # long enough if it was compiled before
+
+    def _hurry(self, whole):
+        """From now on calculate a guess in one go."""
+        whole.prepare()
+        self.whole, self.sec = whole.Whole(self.s, self.ends), 0.0          # what a guess takes is measured anew
+
+    def timed(self):
+        """How long does a guess take?"""
+        for _ in range(4):
+            self.draft([(0, [1, 2, 3], None)])
+        return self
 
     def seats(self, n):
         """Divide the memory into n windows. Forgets what was in them."""
@@ -350,6 +367,16 @@ class Drafter:
         """How many words of this conversation it has not read yet."""
         o, fed = self.fed[i] if i < self.n else (0, [])
         return len(toks) - o - len(fed) if fed == toks[o:o + len(fed)] else len(toks)
+
+    @staticmethod
+    def echo(toks, n=8):
+        """What followed when the last n words stood in this text before, or None. Whoever copies,
+        to correct a letter or change a program, goes on like that nearly always, and finding it
+        takes no time. After fewer words in common the small model guesses better (measured)."""
+        key = toks[-n:]
+        for j in range(len(toks) - 1, n - 1, -1):
+            if toks[j - 1] == key[-1] and toks[j - n:j] == key:
+                return toks[j]
 
     def takes(self, n):
         """Seconds to guess a word for each of n conversations."""
@@ -376,6 +403,9 @@ class Drafter:
             self.seats(1)                     # alone again: all of it
         out, now = {i: None for i, _, _ in asks}, []
         for i, toks, taste in asks:
+            out[i] = self.echo(toks)
+            if out[i] is not None:
+                continue
             pos, new = self._new(i, toks)
             while len(new) > 128:             # a long text, in pieces so that we can be interrupted
                 self.s.forward(self.ends.embed(new[:128]), i * self.s.ctx + pos)
@@ -387,13 +417,13 @@ class Drafter:
                 now.append((i, pos, new, taste, len(toks)))
         if now:
             t0 = time.perf_counter()
-            x = self.s.forward(self.ends.embed([t for _, _, new, _, _ in now for t in new]), [(i * self.s.ctx + pos, len(new)) for i, pos, new, _, _ in now])
+            x, segs = self.ends.embed([t for _, _, new, _, _ in now for t in new]), [(i * self.s.ctx + pos, len(new)) for i, pos, new, _, _ in now]
             last, r = [], -1
             for i, _, new, _, _ in now:
                 self.fed[i][1].extend(new)
                 r += len(new)
                 last.append(r)
-            for (i, _, _, taste, n), row in zip(now, self.ends.logits(x[last])):
+            for (i, _, _, taste, n), row in zip(now, self.whole(x, segs, last) if self.whole and len(x) <= 16 else self.ends.logits(self.s.forward(x, segs)[last])):
                 out[i] = choose(row, taste, n)
             if all(len(new) == 1 for _, _, new, _, _ in now):
                 sec = (time.perf_counter() - t0) / (1 + 0.3 * (len(now) - 1))

@@ -716,7 +716,7 @@ def lead(node, h, role=None):
 
     def ready_all():
         """Send the model out and begin as soon as enough devices are ready."""
-        shown, told = {}, set()
+        shown, told, t0 = {}, set(), time.monotonic()
         while True:
             h._collect()
             ds = here()
@@ -733,7 +733,8 @@ def lead(node, h, role=None):
                     say(f"  Sending the model to {d.name}: {pct}%")
             ui.poll(lines=False)
             todo = [d for d in ds if not d.cap and not d.failed]
-            if not any(d.progress is None for d in todo):     # nobody is about to be ready
+            late = not any(h.is_local(d) for d in ds) and node.crashes <= 3 and time.monotonic() - t0 < 60
+            if not late and not any(d.progress is None for d in todo):     # nobody is about to be ready, nor our own part still starting
                 try:
                     h.begin()
                     for d in todo:
