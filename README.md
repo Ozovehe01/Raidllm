@@ -188,15 +188,18 @@ So long texts and several people gain the most. That a single word takes as long
 the time went: not into reading memory, but into starting 55 small jobs on the card for every
 layer. Since 0.8.1 it is 15.
 
-Whole answers with 0.8.1 on the same rented computer, SmolLM2 1.7B, words (tokens) a second:
+Whole answers with 0.8.2 on the same rented computer, SmolLM2 1.7B, words (tokens) a second. The
+delay of the network is imitated:
 
-| | Without a card | One card with 8 GB |
+| | One person | Eight people, all together |
 |---|---|---|
-| One person | 13, with guesses | 73 by cable, 51 over imitated Wi-Fi, both word by word |
-| Eight people, all together | 49 | 177 |
+| Three laptops without a card, Wi-Fi | 16 | 51 |
+| The card is in a helper, Wi-Fi | 46 | |
+| The card is in a helper, cable | 65 | |
+| The card is in the leader | 76 | 229 |
 
 When the computer with the card was lost in the middle of an answer, the others went on after
-2.3 seconds.
+2.4 seconds.
 
 Of the 36 layers of this model, a card with 8 GB holds all, with room for about four
 conversations. One with 6 GB holds all with a single conversation, one with 4 GB about 22. raidllm
@@ -221,8 +224,10 @@ the words of several people travel together.
 Guessing can also cost time: on a single card, version 0.8.1 was 7 to 13% slower with it than
 without. Since 0.8.2 raidllm works out from the times it measures how many guesses pay, and whether
 to send them ahead or along with the next word. On a single processor that made answers 37 to 47%
-faster than word by word, where guessing had cost 7 to 12% before. On a real card the new way has
-not been measured yet; `tests/pace.py` imitates it.
+faster than word by word, where guessing had cost 7 to 12% before, and three laptops without a card
+66% faster. On the real card in the leader it decided not to guess at all: the card is so fast that
+the small model cannot keep ahead of it. So there guessing costs nothing now, but gains nothing
+either. `tests/pace.py` imitates all of this.
 
 Which cards work:
 
