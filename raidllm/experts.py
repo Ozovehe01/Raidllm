@@ -40,7 +40,10 @@ class Store:
     Beyond the budget, the experts that were not needed for longest make room."""
 
     def __init__(self, path, cfg, budget=None):
-        from .q4 import parts
+        if cfg.form == "deepseek":
+            from .deepseek import parts
+        else:
+            from .q4 import parts
         self.path, self.cfg, self.budget = path, cfg, budget
         self.size = parts(cfg.d, cfg.eff)[1]
         self.ram, self.used, self.lock = {}, 0, threading.Lock()      # (layer, expert): weights, oldest use first
@@ -120,8 +123,11 @@ class Store:
 
     def work(self, layer, y, jobs):
         """jobs: [(expert, rows of y)]. Returns all their answers, in that order."""
-        from .q4 import experts
         boxes = [self.get(layer, e) for e, _ in jobs]                 # held here while in use
+        if self.cfg.form == "deepseek":
+            from .deepseek import experts
+            return experts([b.ctypes.data for b in boxes], y, [r for _, r in jobs], self.cfg).to(DT)
+        from .q4 import experts
         return experts([b.ctypes.data for b in boxes], y, [r for _, r in jobs], self.cfg.d, self.cfg.eff).to(DT)
 
 
@@ -459,14 +465,17 @@ def share(homes, room, size, layers, per, ram, disk, heir):
     return hold, keep, short
 
 
-def mix(y, router, cfg, layer, pool, seen=None):
-    """One expert layer: y (words, d) -> (words, d)."""
+def mix(y, router, cfg, layer, pool, seen=None, chosen=None):
+    """One expert layer: y (words, d) -> (words, d). chosen: how much of which experts, if that is known."""
     n, k, y = len(y), cfg.pick, y.to(DT)      # what a helper receives is exactly what we use ourselves
-    v, ids = (y.double() @ router.T).float().softmax(-1).topk(k)
-    ids, order = ids.sort(-1)
-    v = v.gather(1, order)
-    if cfg.norm_pick:
-        v = v / v.sum(-1, keepdim=True)
+    if chosen:
+        v, ids = chosen
+    else:
+        v, ids = (y.double() @ router.T).float().softmax(-1).topk(k)
+        ids, order = ids.sort(-1)
+        v = v.gather(1, order)
+        if cfg.norm_pick:
+            v = v / v.sum(-1, keepdim=True)
     if seen is not None:
         seen(layer, ids)
     flat = ids.flatten()

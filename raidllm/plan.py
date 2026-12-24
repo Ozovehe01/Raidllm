@@ -12,8 +12,6 @@ from . import fetch
 GIANTS = {
     "deepseek-v4.1-flash": dict(title="DeepSeek V4.1 Flash", L=40, d=5120, ff=2304, experts=384, used=6, total=552e9,
                                 active=16e9, lookup=196e9, x=0.5625, r=1, kv=890, source="arXiv 2609.19969"),
-    "deepseek-v4-flash": dict(title="DeepSeek V4 Flash", L=43, d=4096, ff=2048, experts=256, used=6, total=284e9,
-                              active=13e9, lookup=0, x=0.5625, r=1, kv=3560, source="arXiv 2606.19348"),
 }
 SYSTEM = 4e9                                  # what the system and open programs keep
 WIRE = dict(cable=(0.3e-3, 110e6), wifi=(3e-3, 40e6))     # seconds one way; bytes a second (Wi-Fi: for all together)
@@ -26,6 +24,11 @@ def giant(name):
     m = fetch.CATALOG[name]
     s = m["shape"]
     head, x = s["vocab"] * s["d"], fetch.weight(m)
+    if m.get("form") == "deepseek":           # the expert that every word uses counts as rest: it cannot be cut off
+        one, head = 3 * s["d"] * s["eff"], 2 * s["vocab"] * s["d"]                # two bytes for each number in its two tables
+        return dict(title=m["title"], L=s["L"], d=s["d"], ff=s["eff"], experts=s["experts"], used=s["pick"], common=0, wide=4,
+                    total=s["L"] * (s["dense"] + s["experts"] * one) + 2 * head, active=s["L"] * (s["dense"] + s["pick"] * one) + head,
+                    lookup=0, x=x, r=1, kv=4 * s["hd"] * s["L"], runs=True)
     if "experts" in s:
         rest, one = 2 * s["d"] * s["hd"] * (s["h"] + s["kvh"]) + s["d"] * s["experts"], 3 * s["d"] * s["eff"]
         return dict(title=m["title"], L=s["L"], d=s["d"], ff=s["eff"], experts=s["experts"], used=s["pick"], common=0,
@@ -120,8 +123,9 @@ def pace(m, group, layers, net):
             if i != lead:
                 port[lead] += 2 * msg; port[i] += 2 * msg
         if at not in (None, lead):
-            one += wait + msg / wire
-            port[at] += msg; port[lead] += msg
+            hop = msg * m.get("wide", 1)
+            one += wait + hop / wire
+            port[at] += hop; port[lead] += hop
         at, one = lead, one + fixed + slowest
     if len(group) > 1:
         one += wait

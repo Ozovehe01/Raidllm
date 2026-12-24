@@ -75,7 +75,7 @@ class World:
         h.ctx, h.eos, h.gen, h.frame, h.epoch, h.flight, h.sent_at, h.spares = 1536, -1, 0, 0, 0, {}, 0, []
         h.lanes = [Lane(i, h.ctx) for i in range(lanes)]; h.lane = h.lanes[0]; h.inq = Inbox(s.clock)
         h._join_step = h._replicate = h._check = h.tick = lambda *a: None
-        h.ends = s; h.drafter = s; s.cfg = s; s.d = 1; s.sec = guess / 1000; s.per = .4 * s.sec
+        h.ends = s; h.drafter = s; s.cfg = s; s.d = s.wide = 1; s.sec = guess / 1000; s.per = .4 * s.sec
         h._fresh()
     def embed(s, toks): return torch.tensor(toks, dtype=torch.float32).view(-1, 1)
     def logits(s, x):

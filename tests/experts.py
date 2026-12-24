@@ -1,5 +1,6 @@
 """An expert model over several devices, each with a disk of its own that starts empty.
-usage: RAIDLLM_HOME=... python tests/experts.py SCENARIO     (makes its small model itself)
+usage: RAIDLLM_HOME=... python tests/experts.py SCENARIO [deepling]     (makes its small model itself;
+deepling: one that is built like DeepSeek V4, for the scenarios from "whole" on)
   sums     the expert layer against plain arithmetic, and against itself with others helping
   slow     helpers that answer late, lose a question or are swamped: the work still gets done
   whole    everything fits next to its layer; a device is killed mid-answer
@@ -13,8 +14,9 @@ ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 sys.path.insert(0, ROOT)
 import torch
 what, FIND, T00 = sys.argv[1], random.randrange(20000, 30000), time.monotonic()
-subprocess.run([sys.executable, os.path.join(ROOT, "tests", "clone.py")], check=True)
-NAME = "clone-135m"
+DEEP = sys.argv[2:] == ["deepling"]
+subprocess.run([sys.executable, os.path.join(ROOT, "tests", "deepling.py" if DEEP else "clone.py")], check=True)
+NAME = "deepling" if DEEP else "clone-135m"
 MODELS, BASE = os.path.join(os.environ["RAIDLLM_HOME"], "models"), tempfile.mkdtemp(prefix="raidllm-test-", dir=os.environ.get("TMPDIR"))
 
 
@@ -210,6 +212,9 @@ signal.signal(signal.SIGTERM, lambda *a: sys.exit("stopped from outside"))      
 try:
     # A stands on the main device's disk, as its helper does; the others start with nothing
     sizes = dict(whole=(.8, .8, .8), sliced=(.6, .55, .45), relay=(.6, .55, .45), helper=(.8, .75, .045), short=(.4, .4, .25), grow=(1.2, 1.2))[what]
+    if DEEP:                                  # the whole of it takes 0.25 GB
+        sizes = dict(whole=(.14, .14, .14), sliced=(.123, .1, .072), relay=(.123, .1, .072), helper=(.14, .13, .028), short=(.06, .06, .045),
+                     grow=(.2, .2))[what]
     for i, (n, gb) in enumerate(zip("ABC", sizes)):
         device(n, i + 1, gb, n != "A")
     until(lambda: len(h.spares) == len(sizes))
@@ -246,7 +251,7 @@ try:
             if victim:
                 os.killpg(procs[victim].pid, signal.SIGKILL)
             if what == "grow":
-                device("C", 3, .9)
+                device("C", 3, .15 if DEEP else .9)
         if what == "grow" and "t" in st:
             time.sleep(0.02)
     n = 300 if what == "grow" else N

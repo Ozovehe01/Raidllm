@@ -21,7 +21,7 @@ from pc import Pc, crashed, step
 what = sys.argv[1]
 MODELS, BASE = os.path.join(os.environ["RAIDLLM_HOME"], "models"), tempfile.mkdtemp(prefix="raidllm-test-")
 MODEL, FIND, PORT = os.environ.get("MODEL", "smollm2-1.7b"), random.randrange(20000, 30000), random.randrange(30000, 40000)
-TINY = MODEL.startswith("clone"); ENDS = ("done", "stopped") if TINY else ("done",)       # the stand-in talks until its memory is full, and knows little
+TINY = MODEL.startswith(("clone", "deepling")); ENDS = ("done", "stopped") if TINY else ("done",)       # the stand-in talks until its memory is full, and knows little
 Q = "Describe a morning at a market in about 100 words."
 NET, NS = os.environ.get("NET") or what in ("split", "cut"), f"r{random.randrange(10**4)}"
 def sh(c): subprocess.run(c, shell=True, check=True)
@@ -41,7 +41,7 @@ cluster = secrets.token_hex(8); pcs = {}; trusted = dict(cluster=cluster, device
 def add(i, name, args):
     ram = {"small": "0.5" if name == "Desk" else "6", "short": "2.0", "chain": "4.5" if name == "Desk" else "5.5", "split": "4.5"}.get(what, os.environ.get("RAM", "3"))
     if NET: plug(i)
-    pcs[name] = Pc(name, args, {i}, BASE, ns=f"{NS}n{i}" if NET else None, models=None if os.environ.get("OWN") and i else MODELS, RAIDLLM_FIND_PORT=str(FIND), RAIDLLM_PAGE_PORT=str(PORT + 100), RAIDLLM_LAT_MS="2" if NET else "0", **({} if ram == "0" else {"RAIDLLM_RAM_GB": ram}), **({"RAIDLLM_MBPS": "250"} if what == "early" else {}), RAIDLLM_GPU="pretend:4" if what == "card" and name == "Main" else "off")
+    pcs[name] = Pc(name, args, {i}, BASE, ns=f"{NS}n{i}" if NET else None, models=None if os.environ.get("OWN") and i else MODELS, RAIDLLM_FIND_PORT=str(FIND), RAIDLLM_PAGE_PORT=str(PORT + 100), RAIDLLM_LAT_MS="2" if NET else "0", **({} if ram == "0" else {"RAIDLLM_RAM_GB": ram}), **({"RAIDLLM_MBPS": "80" if MODEL == "deepling" else "250"} if what == "early" else {}), RAIDLLM_GPU="pretend:4" if what == "card" and name == "Main" else "off")
 add(0, "Main", ["start", "--port", str(PORT), "--wait", "3", "--model", MODEL, "--context", os.environ.get("CTX", "2048")])
 for i, n in enumerate(("Desk", "Lap")):
     id, key = ("f0"[i]) + secrets.token_hex(16)[1:], secrets.token_hex(32); trusted["devices"][id] = dict(name=n, key=key, since=0)      # with equal room the lower one leads next: Lap
@@ -59,7 +59,7 @@ def leader(*c, sign="Ready after"):
 try:
     for p in pcs.values(): p.on()
     for p in pcs.values(): p.open()
-    main.see("you> $", 90); desk.see("too little free memory" if what == "small" else "can now take over", 60); lap.see("can now take over", 60); os.environ.get("OWN") and what != "early" and main.see("Every expert is now on two computers", 90); step("three devices ready" + (", Desk says it cannot take over" if what == "small" else "")); desk.until(lambda: desk.view.get("phase") == "chat")
+    main.see("\nyou> ", 90); desk.see("too little free memory" if what == "small" else "can now take over", 60); lap.see("can now take over", 60); os.environ.get("OWN") and what != "early" and main.see("Every expert is now on two computers", 90); step("three devices ready" + (", Desk says it cannot take over" if what == "small" else "")); desk.until(lambda: desk.view.get("phase") == "chat")
     cid, nid = desk.send(Q if what != "over" else "Hi")
     if what == "over":
         desk.done(cid, nid); main.type("/end"); desk.see("session was ended"); time.sleep(4); assert "taking over" not in desk.text + lap.text; step("ended on purpose: nobody took over"); raise SystemExit(0)

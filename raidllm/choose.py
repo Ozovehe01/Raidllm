@@ -76,9 +76,12 @@ def weigh(name, devices, ctx, main_free_disk, running=None, lanes=1):
     # pass. The main device also does the guessing and the final scoring.
     rate = next((i["rate"] for i, is_main in devices if is_main), max(i["rate"] for i, _ in devices))
     rate = max([rate] + [i["card"]["rate"] for i, is_main in devices if is_main and i.get("card")])
-    g = fetch.CATALOG[m["guesser"]]
-    guess = (g["shape"]["L"] * fetch._params(g) + g["shape"]["vocab"] * g["shape"]["d"]) / 2 / rate
-    out["speed"] = 3 / (sum(stages) + max(stages) + 3 * guess + m["shape"]["vocab"] * m["shape"]["d"] / rate)
+    g, last = fetch.CATALOG.get(m["guesser"]), m["shape"]["vocab"] * m["shape"]["d"] / rate
+    if g:
+        guess = (g["shape"]["L"] * fetch._params(g) + g["shape"]["vocab"] * g["shape"]["d"]) / 2 / rate
+        out["speed"] = 3 / (sum(stages) + max(stages) + 3 * guess + last)
+    else:                                     # nobody guesses: word after word
+        out["speed"] = 1 / (sum(stages) + last)
     out["uses"] = len(p)
     return dict(out, state=OK if out["speed"] >= 2 else TIGHT)
 
@@ -133,6 +136,7 @@ def table(opts, best, devices):
     lend = sum(usable(i["ram"]) for i, _ in devices) / 1e9
     n = len(devices)
     rows = [f"Your {n} device{'s' if n > 1 else ''} can lend {lend:.1f} GB of memory together.", ""]
+    wide = max(len(o["title"]) for o in opts) + 2
     for i, o in enumerate(opts, 1):
         if o["state"] == NO:
             tail = o["why"]
@@ -143,5 +147,5 @@ def table(opts, best, devices):
             if n > 1:
                 tail += "; survives losing a device" if o["safe"] else "; NOT protected if a device leaves"
         got = "downloaded" if o["ready"] else f"{o['download'] / 1e9:.1f} GB download"
-        rows.append(f"{'>' if o is best else ' '} {i}. {o['title']:<14}{o['need'] / 1e9:5.1f} GB   {got:<18} {tail}")
+        rows.append(f"{'>' if o is best else ' '} {i:>2}. {o['title']:<{wide}}{o['need'] / 1e9:5.1f} GB   {got:<18} {tail}")
     return "\n".join(rows)

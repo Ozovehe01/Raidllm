@@ -23,7 +23,7 @@ def _kept():
     """The folder for what was compiled on this computer, or None. It goes with exactly this code."""
     here, h = os.path.dirname(os.path.abspath(__file__)), hashlib.sha256()
     try:
-        for f in ("q4.py", "whole.py"):
+        for f in ("q4.py", "whole.py", "deepseek.py"):
             h.update(open(os.path.join(here, f), "rb").read())
         d = os.path.join(os.environ.get("RAIDLLM_HOME") or os.path.expanduser("~/.raidllm"), "compiled", h.hexdigest()[:12])
         os.makedirs(d, exist_ok=True)

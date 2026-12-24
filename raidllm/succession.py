@@ -284,7 +284,7 @@ class Standby:
         elif t == "model":
             self.able, self.rep = False, None
             self.job = dict(msg, todo=[], at=0, out=None)
-            for model, files in ((msg["model"], msg["files"]), (msg["guesser"], msg["gfiles"])):
+            for model, files in self._sets(msg):
                 if not fetch.safe(model, files):
                     return conn.close()
                 os.makedirs(fetch.folder(model), exist_ok=True)
@@ -298,6 +298,11 @@ class Standby:
             self.job["lanes"] = msg["lanes"]
         elif t == "file":
             self._file(conn, msg, buf)
+
+    @staticmethod
+    def _sets(j):
+        """The model, and the one that guesses, if there is one."""
+        return [(m, f) for m, f in ((j["model"], j["files"]), (j["guesser"], j["gfiles"])) if m]
 
     def _ask(self, conn):
         j = self.job
@@ -328,7 +333,7 @@ class Standby:
 
     def _finish(self, conn, j):
         """Wait for the helper's part, then warm the files a takeover will need."""
-        sets = ((j["model"], j["files"]), (j["guesser"], j["gfiles"]))
+        sets = self._sets(j)
         while not all(os.path.exists(os.path.join(fetch.folder(m), f)) for m, fs in sets for f in fetch.must(fs)):
             time.sleep(0.3)
             if j is not self.job or conn.closed:

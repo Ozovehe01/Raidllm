@@ -227,6 +227,16 @@ class Desk:
                 self.hub.silent(nid)
 
 
+# How each family of models marks who speaks: (start with rules, start without, a question,
+# between an answer and the next question, how to keep typed text from looking like a mark)
+MARKS = {
+    "deepseek": ("<｜begin▁of▁sentence｜>{}", "<｜begin▁of▁sentence｜>", "<｜User｜>{}<｜Assistant｜>", "",
+                 lambda s: s.replace("<｜", "<\u200b｜").replace("think>", "think\u200b>")),
+    None: ("<|im_start|>system\n{}<|im_end|>", "", "<|im_start|>user\n{}<|im_end|>\n<|im_start|>assistant\n", "\n",
+           lambda s: s.replace("<|", "<\u200b|")),
+}
+
+
 class Job:
     """One question, lent to the leader until it is answered."""
 
@@ -302,15 +312,16 @@ class Talk:
     def compose(self, nodes, rules):
         """Tokens up to where the last of these messages starts, and the first one included.
         Raises ValueError with a reason if the question alone is too long."""
-        h, m, clean = self.h, fetch.CATALOG[self.h.model], lambda s: s.replace("<|", "<\u200b|")
+        h, m = self.h, fetch.CATALOG[self.h.model]
+        ruled, bare, asks, join, clean = MARKS.get(m.get("form"), MARKS[None])
         me, path, extra = nodes[-1], nodes[:-1], rules
-        top = self._enc(f"<|im_start|>system\n{clean(extra)}<|im_end|>") if extra.strip() else []
+        top = self._enc(ruled.format(clean(extra)) if extra.strip() else bare)
         parts = []
         for i, n in enumerate(path):
             if n["role"] == "user":
                 text = "".join(f"File {f['name']}:\n```\n{f['text']}\n```\n\n" for f in n.get("files") or []) + n["text"]
                 fix = m["prefix"] if not (me.get("think") and i == len(path) - 1) else ""
-                parts.append([n["id"], f"<|im_start|>user\n{clean(text)}<|im_end|>\n<|im_start|>assistant\n{fix}", []])
+                parts.append([n["id"], asks.format(clean(text)) + fix, []])
             elif parts:                       # exactly what was written, so it need not be read again
                 same = n.get("ids") and n.get("model") == h.model and not n["text"].startswith("<think>")
                 parts[-1][2] = (n["ids"] if same else self._enc(clean(seen(n["text"])))) + [h.eos]
@@ -325,7 +336,7 @@ class Talk:
         def build(at):
             out = list(top)
             for _, q, ans in parts[at:]:
-                out += self._enc(("\n" if out else "") + q) + ans
+                out += self._enc((join if out else "") + q) + ans
             return out
         out = build(at)
         if len(out) > room:                   # forget in big steps: each one means reading again
@@ -407,6 +418,8 @@ class Talk:
             seed, words = int(n.get("seed") or 0), self.tok.get_vocab_size()
             if not all(isinstance(t, int) and 0 <= t < words for t in prompt + done):
                 raise ValueError("This conversation cannot be read.")
+            if not done and n.get("think") and fetch.CATALOG[h.model].get("form") == "deepseek":
+                done = self._enc("<think>")   # this family waits for us to open its thoughts
         except (KeyError, TypeError, AttributeError):
             return self._over(j, "failed", why="This conversation cannot be read.")
         except ValueError as e:

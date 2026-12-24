@@ -14,7 +14,7 @@ from itertools import permutations
 from . import cards, experts, fetch, net
 from .worker import runs
 from .succession import spare
-from .model import BLOCK, Drafter, Ends, block, choose
+from .model import BLOCK, Copier, Drafter, block, choose, ends
 
 CHUNK, SIP = 4 * BLOCK, BLOCK                 # words read at once: alone, and while others get answers
 
@@ -479,7 +479,7 @@ class Head:
     def _describe(self):
         return dict(t="model", mid=self.mid, model=self.model, ctx=self.ctx, lanes=len(self.lanes), files=fetch.manifest(self.model),
                     guesser=fetch.CATALOG[self.model]["guesser"],
-                    gfiles=fetch.manifest(fetch.CATALOG[self.model]["guesser"]))
+                    gfiles=fetch.manifest(fetch.CATALOG[self.model]["guesser"]) if fetch.CATALOG[self.model]["guesser"] else {})
 
     @property
     def size(self):
@@ -496,11 +496,15 @@ class Head:
         On the graphics card if it has room to spare. The guesser is small and reads word
         by word, so the processor may well be the faster place for it."""
         self._fresh()
-        guesser, card = fetch.folder(entry["guesser"]), cards.find()
+        card = cards.find()
         if card and card.free() < 1.3 * fetch.head_ram(entry, self.ctx):
             card = None
-        self.ends = Ends(self.target, card=card)
+        self.ends = ends(self.target, card)
         self._know_experts()
+        if not entry["guesser"]:
+            self.drafter = Copier()
+            return
+        guesser = fetch.folder(entry["guesser"])
         self.drafter = Drafter(guesser, self.ctx).timed()
         card = card and cards.trial(guesser, 1)[0]
         if card:
@@ -627,7 +631,7 @@ class Head:
             return self.on_page(w, msg)
         if t == "want":
             c = self.current
-            sets = {c["model"]: c["files"], c["guesser"]: c["gfiles"]} if c else {}
+            sets = {m: f for m, f in ((c["model"], c["files"]), (c["guesser"], c["gfiles"])) if m} if c else {}
             if c and msg["mid"] == c["mid"] and msg["file"] in sets.get(msg["model"], ()) and 0 < msg["n"] <= 4 << 20:
                 with open(os.path.join(fetch.folder(msg["model"]), msg["file"]), "rb") as f:
                     f.seek(msg["off"])
@@ -1422,7 +1426,7 @@ class Head:
         """How often guesses for this conversation are right. At first, as often as for others.
         The less is known, the more it hopes: who never tries does not find out."""
         a, m = l.stats["accepted"], l.stats["misses"]
-        return 0.95 if self._copies(l) else min(0.95, (a + 6 * self.luck) / (a + m + 6) + 0.25 / math.sqrt(1 + a + m))
+        return 0.95 if self._copies(l) else 0.0 if isinstance(self.drafter, Copier) else min(0.95, (a + 6 * self.luck) / (a + m + 6) + 0.25 / math.sqrt(1 + a + m))
 
     def _copies(self, l):
         """Does this answer repeat something that stands above? See Drafter.echo."""
@@ -1557,7 +1561,7 @@ class Head:
     def _take(self, segs, buf):
         """Results came back: the next word for each conversation that was in the frame."""
         total, row, use = sum(k for *_, k in segs), 0, []
-        h = net.unpack(buf, (total, self.ends.cfg.d)) if total else None
+        h = net.unpack(buf, (total, self.ends.cfg.wide)) if total else None
         for p, n, gen, k in segs:
             l = self.lanes[p // self.ctx]
             if l.on and l.gen == gen:

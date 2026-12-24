@@ -71,7 +71,7 @@ pages on the others stay open and their answers continue.
 - Answers with headings, tables, code and formulas; stop, continue, answer again.
 - Edit a question or ask for another answer: old versions are kept, and you switch
   between them.
-- Think first (Qwen3 models), and three levels of variety: exact, balanced, lively.
+- Think first (Qwen3 and DeepSeek), and three levels of variety: exact, balanced, lively.
 - Add text files by button, by dropping them on the page or by pasting a long text.
 - Web pages, drawings and JavaScript written by the model run beside the chat, shut
   off from the internet, your files and the page.
@@ -276,10 +276,10 @@ raidllm plan qwen3-30b-experts --laptops 4x16
 ```
 
 ```bash
-raidllm plan deepseek-v4.1-flash --laptops 45x16 --chats 20
+raidllm plan deepseek-v4-flash --laptops 24x16
 ```
 
-`45x16` means 45 laptops with 16 GB. Write `5x32@60` for five with 32 GB that read 60 GB a
+`24x16` means 24 laptops with 16 GB. Write `5x32@60` for five with 32 GB that read 60 GB a
 second. How fast a laptop reads its memory decides the speed, so let everyone measure
 theirs and send you the result:
 
@@ -287,8 +287,8 @@ theirs and send you the result:
 raidllm plan --measure
 ```
 
-**raidllm can plan the DeepSeek models but not run them yet.** It runs the ones in the table
-below. "All together" is what the laptops could do if they always had enough to do; raidllm itself
+It can plan every model in the table below, and `deepseek-v4.1-flash`, which raidllm cannot run
+yet. "All together" is what the laptops could do if they always had enough to do; raidllm itself
 writes at most eight answers at a time. The estimate was checked against eleven real laptops
 running a model of 975 billion numbers ([Cascadia](https://arxiv.org/abs/2610.07219)): it came
 within 8% of their measured speed. It says nothing about how long the first word takes after a
@@ -298,11 +298,12 @@ long question.
 
 Very large models are "mixtures of experts": each layer has many small parts, the experts,
 and uses only a few of them for each word. That is why slow laptops can carry such a model
-at all, and it is where to cut. One layer of DeepSeek V4.1 Flash takes 7.8 GB, too much for
-many laptops, but one of its experts takes 20 MB, so any laptop can hold some.
+at all, and it is where to cut. One layer of DeepSeek V4 Flash takes 3.6 GB, too much for
+many laptops, but one of its experts takes 13 MB, so any laptop can hold some.
 
-raidllm runs its first model of this kind, Qwen3 30B: 30 billion numbers, of which it reads
-3 billion for each word. It is cut in two ways at once:
+raidllm runs two of this kind. Qwen3 30B has 30 billion numbers and reads 3 billion of them for
+each word. DeepSeek V4 Flash has 284 billion and reads about 13 billion. They are cut in two ways
+at once:
 
 - **Layers** as before: who works on them, one after another, and remembers the
   conversation.
@@ -319,7 +320,8 @@ computers, `/devices` and the page say who has to stay.
 
 ## Models
 
-Compressed to about 5 bits per weight. Sizes include everything a computer needs to
+Compressed to about 5 bits per weight. DeepSeek V4 Flash stays exactly as DeepSeek published it,
+about 4 bits for its experts and 8 for the rest. Sizes include everything a computer needs to
 take over from any other, the main one too.
 
 | Model | On each disk | Download on the main computer |
@@ -331,6 +333,7 @@ take over from any other, the main one too.
 | Qwen3 14B | 11.0 GB | 29.5 GB |
 | Qwen3 32B | 22.2 GB | 65.5 GB |
 | Qwen3 30B with experts | about 12 GB with three computers, less with more; all 17.5 GB on the main one | 17.2 GB |
+| DeepSeek V4 Flash | about 14 GB with 24 computers; all 157 GB on the main one | 156 GB |
 
 The download is compressed piece by piece and each piece is then deleted, so it
 never needs that much disk at once. It can be interrupted and continues later.
@@ -371,7 +374,7 @@ answers are being written and how many wait.
 
 **What this cannot hide.** To answer a question, computers have to work on it. The one that leads
 has the words in memory while it answers and for up to ten minutes after, and the one with the
-first layers gets numbers that stand for single words. Even in the middle of a model, researchers
+first layers gets numbers that stand for single words, with DeepSeek the first three layers. Even in the middle of a model, researchers
 [recovered 88% of the words](https://www.alphaxiv.org/abs/2503.09022) from such numbers. raidllm
 never shows or stores them, but someone who changes the program on their computer could read
 along. The memory of the running conversation is also copied to a hidden file on its neighbours'
@@ -410,11 +413,16 @@ load, for example after a loss.
 
 ## Limits
 
+- **DeepSeek V4 Flash has not run on a group of computers yet.** The published weights were run
+  through every layer on one machine that holds only a few of them at a time, and answered
+  correctly. Sharing it, and losing computers, was tested with a small model of the same build.
 - **Not tried on real laptops yet.** Tested with SmolLM2 1.7B, Qwen3 8B and Qwen3 30B with
   experts, as separate processes on one Linux machine, takeovers also with a separate virtual
   network for each. Not on Windows, on a Mac or over real Wi-Fi. The only graphics card tried
   is an NVIDIA L4. The other models are checked against their published files but were not run.
 - Models made of experts do not use graphics cards.
+- DeepSeek V4 Flash answers without guessing ahead, except where it repeats something from the
+  conversation. The part DeepSeek published for guessing is not used yet.
 - New computers can only be paired while the original main computer is there, because only it
   keeps the list of who is trusted. Those already paired can come and go at any time.
 - A computer can only take over if leading fits in its memory: 1.5 to 1.8 GB
@@ -499,6 +507,16 @@ RAIDLLM_HOME=~/.raidllm python tests/clone.py
 
 ```bash
 RAIDLLM_HOME=~/.raidllm python tests/experts.py whole
+```
+
+Those for DeepSeek use a small one with random weights, built and published like DeepSeek V4:
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/deepseek.py
+```
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/experts.py sliced deepling
 ```
 
 ## Credits and license

@@ -699,7 +699,8 @@ def lead(node, h, role=None):
 
         def go():
             try:
-                fetch.prepare(fetch.CATALOG[model]["guesser"])
+                if fetch.CATALOG[model]["guesser"]:
+                    fetch.prepare(fetch.CATALOG[model]["guesser"])
                 fetch.prepare(model)
                 out.append(None)
             except BaseException as e:        # handed to the main thread

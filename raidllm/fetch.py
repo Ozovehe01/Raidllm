@@ -27,6 +27,8 @@ def folder(name):
 def _params(m):
     """Numbers in one layer that are read for every word."""
     c = m["shape"]
+    if m.get("form") == "deepseek":
+        return c["dense"] + 3 * c["d"] * c["pick"] * c["eff"]
     return 2 * c["d"] * c["hd"] * (c["h"] + c["kvh"]) + 3 * c["d"] * (c["pick"] * c["eff"] if "experts" in c else c["ff"])
 
 
@@ -38,12 +40,14 @@ def _stored(m):
 
 def weight(m):
     """Bytes per number."""
-    return 0.5625 if m.get("form") == "ready" else 0.625 if m["q4"] else 2
+    return dict(ready=0.5625, deepseek=0.53125)[m["form"]] if m.get("form") else 0.625 if m["q4"] else 2
 
 
 def layer_ram(m, ctx):
     """RAM for one layer: weights plus conversation memory."""
     c = m["shape"]
+    if m.get("form") == "deepseek":           # what every word reads has a byte for each number
+        return c["dense"] + experts_ram(m) + 2 * c["kvh"] * c["hd"] * ctx * 2
     return _stored(m) * weight(m) + 2 * c["kvh"] * c["hd"] * ctx * (4 if m["q4"] else 2)
 
 
@@ -55,18 +59,22 @@ def experts_ram(m):
 
 def share_size(m):
     """What every device has to store on disk."""
-    return m["shape"]["L"] * _stored(m) * weight(m)
+    return m["shape"]["L"] * layer_ram(m, 0)
 
 
 def lead_size(m):
     """Extra disk that lets a device stand in for the main one."""
-    s, g = m["shape"], CATALOG[m["guesser"]]
+    s, g = m["shape"], CATALOG.get(m["guesser"])
+    if not g:
+        return s["vocab"] * s["d"] * 4
     return s["vocab"] * s["d"] * 2.625 + share_size(g) + g["shape"]["vocab"] * g["shape"]["d"] * 2.625
 
 
 def head_ram(m, ctx):
     """Extra RAM on the main device: output layer plus the guessing model."""
     total = 0
+    if m["guesser"] is None:                  # words it copied from the text are its only guesses
+        return m["shape"]["vocab"] * m["shape"]["d"] * 2
     for x in (m, CATALOG[m["guesser"]]):
         total += x["shape"]["vocab"] * x["shape"]["d"] * (0.625 if x["q4"] else 2)
     return total + x["shape"]["L"] * layer_ram(x, ctx)
@@ -197,7 +205,7 @@ def _write(path, file, tensors):
 
 def _outputs(f, m):
     """The files made from one group of tensors."""
-    if f.startswith("experts-"):
+    if f.startswith("experts-") and not f.endswith(".bin"):
         from .experts import stripes
         return [f"{f}-{s:02d}.bin" for s in range(stripes(m["shape"]["experts"]))]
     return [f]
@@ -245,8 +253,11 @@ def _pack(tensors, q4):
     return out
 
 
-def _target(t):
-    """Which output file and short name a downloaded tensor belongs to."""
+def _target(t, form=None):
+    """Which output file and short name a downloaded tensor belongs to, or None."""
+    if form == "deepseek":
+        from .deepseek import target
+        return target(t)
     t, kind = t.removeprefix("model.").rsplit(".", 1)
     kind = "" if kind == "weight" else "/" + kind
     if t.startswith("layers."):
@@ -267,7 +278,7 @@ def prepare(name, say=print):
     for f in files:
         if not f.endswith(".safetensors"):
             _download(m["repo"], f, *files[f], os.path.join(path, f), f)
-    c, want = Config(path), m["shape"]
+    c, want, form = Config(path), m["shape"], m.get("form")
     if [c.d, c.L, c.ff, c.h, c.kvh, c.hd, c.experts] != [want.get(k, 0) for k in ("d", "L", "ff", "h", "kvh", "hd", "experts")]:
         raise SystemExit(f"{name}: the catalog does not match the model")
     idx = os.path.join(path, "model.safetensors.index.json")
@@ -276,8 +287,7 @@ def prepare(name, say=print):
     parts, expect = {}, {}
 
     def expected(names):
-        for t in names:
-            f, k = _target(t)
+        for f, k in filter(None, (_target(t, form) for t in names)):
             expect.setdefault(f, set()).add(k)
 
     def missing(f):
@@ -285,20 +295,27 @@ def prepare(name, say=print):
     if where:
         expected(where)
     for n, sh in enumerate(shards):
-        if where and not any(s == sh and missing(_target(t)[0]) for t, s in where.items()):
+        if where and not any(s == sh and (to := _target(t, form)) and missing(to[0]) for t, s in where.items()):
             continue                          # everything in this piece is already done
         local = os.path.join(raw, sh)
         _download(m["repo"], sh, *files[sh], local, f"{m['title']}, part {n + 1} of {len(shards)}")
         with Weights(local) as w:
             if not where:
                 expected(w.meta)
-            for t in sorted(w.meta):
-                f, k = _target(t)
+            for (f, k), t in sorted((to, t) for t in w.meta if (to := _target(t, form))):
                 if missing(f):
                     parts.setdefault(f, {})[k] = w.get(t)
                     if set(parts[f]) == expect[f]:
                         ts = parts.pop(f)
-                        if f.startswith("experts-"):
+                        if form == "deepseek":
+                            from . import deepseek
+                            if f.startswith("experts-"):
+                                with open(os.path.join(path, f + ".part"), "wb") as o:
+                                    o.write(deepseek.expert_file(ts))
+                                os.replace(os.path.join(path, f + ".part"), os.path.join(path, f))
+                            else:
+                                _write(path, f, deepseek.keep(ts))
+                        elif f.startswith("experts-"):
                             _write_experts(path, f, ts)
                         elif m.get("form") == "ready":
                             _write(path, f, _join(ts))

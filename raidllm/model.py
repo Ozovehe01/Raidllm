@@ -23,8 +23,8 @@ from . import experts
 
 DT = torch.bfloat16
 BLOCK = 32                                    # long texts are read in blocks that start at multiples of this
-KINDS = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "U8": torch.uint8,
-         "U16": torch.uint16, "U32": torch.uint32}
+KINDS = {"BF16": torch.bfloat16, "F32": torch.float32, "F16": torch.float16, "U8": torch.uint8, "I8": torch.int8,
+         "U16": torch.uint16, "U32": torch.uint32, "I64": torch.int64, "F8_E4M3": torch.float8_e4m3fn, "F8_E8M0": torch.float8_e8m0fnu}
 
 
 class Weights:
@@ -69,13 +69,21 @@ class Weights:
 class Config:
     def __init__(self, path):
         c = json.load(open(os.path.join(path, "config.json")))
-        self.d, self.L, self.ff = c["hidden_size"], c["num_hidden_layers"], c["intermediate_size"]
+        self.d, self.L, self.path = c["hidden_size"], c["num_hidden_layers"], path
+        self.form, self.wide = "deepseek" if c.get("model_type") == "deepseek_v4" else "plain", self.d     # wide: numbers a word travels as
+        if self.form == "deepseek":
+            from . import deepseek
+            return deepseek.understand(self, c)
+        self.ff = c["intermediate_size"]
         self.h, self.kvh = c["num_attention_heads"], c.get("num_key_value_heads", c["num_attention_heads"])
         self.hd = c.get("head_dim") or self.d // self.h
         self.eps, self.theta = c["rms_norm_eps"], c.get("rope_theta", 10000.0)
         self.experts, self.pick = c.get("num_experts") or 0, c.get("num_experts_per_tok", 0)
         self.eff, self.norm_pick = c.get("moe_intermediate_size", 0), c.get("norm_topk_prob", False)
-        self.path = path
+
+    def row(self):
+        """Bytes in which a layer remembers one word, on the processor."""
+        return 2 * self.kvh * self.hd * (2 if self.form == "deepseek" else 4)
 
 
 def layer_file(path, i):
@@ -121,9 +129,13 @@ class Slice:
     def __init__(self, path, lo, hi, ctx=2048, dtype=DT, budget=None, pool=None, lanes=1, card=None, fast=0):
         self.cfg, self.ctx, self.dt, self.size = Config(path), ctx, dtype, ctx * lanes
         c = self.cfg
-        inv = 1.0 / (c.theta ** (torch.arange(0, c.hd, 2).float() / c.hd))
-        ang = torch.outer(torch.arange(ctx).float(), inv)
-        self.cos, self.sin = torch.cat([ang, ang], -1).cos(), torch.cat([ang, ang], -1).sin()
+        if c.form == "deepseek":
+            from . import deepseek
+            self.turns = deepseek.turns(ctx, c, False), deepseek.turns(ctx, c, True)
+        else:
+            inv = 1.0 / (c.theta ** (torch.arange(0, c.hd, 2).float() / c.hd))
+            ang = torch.outer(torch.arange(ctx).float(), inv)
+            self.cos, self.sin = torch.cat([ang, ang], -1).cos(), torch.cat([ang, ang], -1).sin()
         self.w, self.kv, self.pool, self.seen = {}, {}, None, None
         self.card, self.fast, self.on = card, fast, {}            # on: the card a layer is on, or None
         if c.experts:                         # pool: who works out the experts
@@ -137,6 +149,11 @@ class Slice:
         for i in layers:
             if i not in self.w:
                 with Weights(layer_file(self.cfg.path, i)) as f:
+                    if self.cfg.form == "deepseek":
+                        from . import deepseek
+                        self.w[i], self.on[i] = deepseek.weights(f, i, self.cfg), None
+                        self.pool.load([i])
+                        continue
                     w = {k: matrix(f, k, self.dt) for k in ("q", "k", "v", "o") + (() if self.pool else ("gate", "up", "down"))}
                     w.update({k: f.get(k).float() for k in ("n1", "n2", "qn", "kn", "router") if k in f.meta})
                     if "router" in w:         # precise enough that company does not matter
@@ -169,7 +186,7 @@ class Slice:
         for i in layers:
             if i not in self.kv:
                 on = self.on.get(i)
-                self.kv[i] = torch.zeros(2, c.kvh, self.size, c.hd, dtype=DT if on else self.dt, device=on.dev if on else None)
+                self.kv[i] = torch.zeros(2, c.kvh, self.size, c.hd, dtype=DT if on or c.form == "deepseek" else self.dt, device=on.dev if on else None)
 
     def peek(self, layers, p, n):
         """The memory of n words from place p on, as it travels: (layer, 2, heads, n, size)."""
@@ -207,6 +224,15 @@ class Slice:
         segs = [(segs, total)] if isinstance(segs, int) else segs
         layers = range(self.lo, self.hi) if layers is None else layers
         self.ensure_kv(layers)
+        if c.form == "deepseek":
+            from . import deepseek
+            parts, r = [], 0
+            for p, n in segs:
+                parts.append((r, r + n, p // self.ctx * self.ctx, p, n))
+                r += n
+            for i in layers:
+                x = deepseek.layer(c, i, self.w[i], x, self.kv[i], parts, self.pool, self.seen, *self.turns)
+            return x.to(DT)
         at, parts, r = [], [], 0
         for p, n in segs:
             base = p // self.ctx * self.ctx
@@ -261,7 +287,7 @@ def is_q4(path):
 
 def dense_ram(cfg, ctx):
     """Bytes one layer of an expert model needs without its experts."""
-    return os.path.getsize(layer_file(cfg.path, 0)) + 2 * cfg.kvh * cfg.hd * ctx * 4
+    return max(os.path.getsize(layer_file(cfg.path, i)) for i in range(cfg.L)) + cfg.row() * ctx
 
 
 def best_dtype(path):
@@ -285,6 +311,14 @@ def best_dtype(path):
         out.append((sec(4), dt, min(0.6, max(0.05, (sec(8) / sec(1) - 1) / 7))))
     sec, dt, each = min(out, key=lambda z: z[0])
     return dt, sec, each
+
+
+def ends(path, card=None):
+    cfg = Config(path)
+    if cfg.form == "deepseek":
+        from . import deepseek
+        return deepseek.Ends(path, cfg, Weights(os.path.join(path, "head.safetensors")))
+    return Ends(path, card=card)
 
 
 class Ends:
@@ -440,6 +474,22 @@ class Drafter:
                 sec = (time.perf_counter() - t0) / (1 + 0.3 * (len(now) - 1))
                 self.sec += (sec - self.sec) * (0.2 if self.sec else 1)
         return [out[i] for i, _, _ in asks]
+
+
+class Copier:
+    """For models without a small relative that knows the same words: its only guesses are
+    those that Drafter.echo finds in the conversation. They cost nothing."""
+    sec = per = 0.0
+    most, echo = None, staticmethod(Drafter.echo)
+
+    def takes(self, n):
+        return 0.0
+
+    def behind(self, i, toks):
+        return 0
+
+    def draft(self, asks, tick=None):
+        return [self.echo(toks) for _, toks, _ in asks]
 
 
 def valid_prefix(tags, commit):

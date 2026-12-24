@@ -299,7 +299,7 @@ class Session:
         self._unmirror()
         self.mirrors = {}
         self.m.resize(self.size)
-        self.log = torch.zeros(self.size, self.m.cfg.d, dtype=DT)
+        self.log = torch.zeros(self.size, self.m.cfg.wide, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
         self.m.fast = self._on_card()
         if self.pool:                         # what this frees is for experts
@@ -354,7 +354,7 @@ class Session:
         if fast:
             cap = min(cfg.L, cap if card.shared else cap + fast)
             fast = min(fast, cap)
-        self.log = torch.zeros(self.size, cfg.d, dtype=DT)
+        self.log = torch.zeros(self.size, cfg.wide, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
         self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap, fast=fast, fms=csec * 1000, more=more, each=each))
         self.say(f"Ready. Room for {cap} of {cfg.L} layers" + (f", {fast} of them on the graphics card ({card.name})." if fast else "."))
@@ -370,15 +370,20 @@ class Session:
     def _ready_experts(self, cfg):
         """Which layers and which experts we hold are two separate questions."""
         from . import q4
-        q4.warm_experts()
-        per, free = dense_ram(cfg, self.size), usable(free_ram())
+        if cfg.form == "deepseek":
+            from . import deepseek
+            q4.sure(lambda: deepseek.warm(cfg))
+        else:
+            q4.warm_experts()
+        # what was sent on is remembered as well, and there words may be several times as wide
+        per, free = dense_ram(cfg, self.size), usable(free_ram()) - 2 * (cfg.wide - cfg.d) * self.size
         self.free, self.room = free, int(max(0, free - 2 * per))
         store = experts.Store(self.path, cfg, budget=max(self.room, 1))
         self.pool = experts.Shared(store, self.pid, self._route, lambda m: self.head.send(dict(m, mid=self.mid)), self.files,
                                    lambda p: self.peers.get(p) is not None and self.peers[p].closed)
         self.pool.limit(free, per)
         self.m = Slice(self.path, 0, 0, self.ctx, torch.float32, pool=self.pool, lanes=self.lanes)
-        self.log = torch.zeros(self.size, cfg.d, dtype=DT)
+        self.log = torch.zeros(self.size, cfg.wide, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
         layer = per + cfg.experts * store.size
         ms = 1.2e3 * fetch._params(fetch.CATALOG[self.model]) / speed()
@@ -419,7 +424,7 @@ class Session:
         if not any(live):
             return                            # all of it was guesses that turned out wrong
         t0 = time.perf_counter()
-        x = net.unpack(buf, (sum(s[1] for s in segs), self.m.cfg.d))
+        x = net.unpack(buf, (sum(s[1] for s in segs), self.m.cfg.wide))
         if not all(live):
             x = torch.cat([a for a, ok in zip(x.split([s[1] for s in segs]), live) if ok])
             segs = [s for s, ok in zip(segs, live) if ok]
@@ -545,7 +550,7 @@ class Session:
         if msg["epoch"] != self.epoch:
             return                            # a recovery that was itself interrupted
         p, end = msg["p"], msg["end"]
-        x = self.log[p:end] if buf is None else net.unpack(buf, (end - p, self.m.cfg.d))
+        x = self.log[p:end] if buf is None else net.unpack(buf, (end - p, self.m.cfg.wide))
         ys, s, at, gen = [], 0, p // self.ctx * self.ctx, self.gen
         while s < end - p:                    # cut where reading always cuts
             n = block(p - at + s, msg["asked"] - at, 128)

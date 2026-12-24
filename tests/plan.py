@@ -14,6 +14,10 @@ print("DeepSeek V4.1 Flash"); near("numbers in the experts, below the total (bil
 near("size of the download (GB)", (plan.need(m, 0, 0) + m["lookup"]) / 1e9, 510, .02)
 near("table: 2 modules x 3 orders x 8 heads x 2^24 rows x 256 (billion)", 2 * 3 * 8 * 2 ** 24 * 256 / 1e9, 196, .06)
 
+f = plan.giant("deepseek-v4-flash"); one = f["experts"] * f["L"] * 3 * f["d"] * f["ff"]
+print("DeepSeek V4 Flash"); near("numbers (billion)", (f["total"] + f["L"] * 2e6) / 1e9, 284, .03); near("read for each word (billion)", f["active"] / 1e9, 13, .15)
+near("published files without the part for guessing (GB)", plan.need(f, 0, 0) / 1e9, 156.03, .01)
+
 q = plan.giant("qwen3-30b-experts"); print("Qwen3 30B with experts"); near("numbers (billion)", q["total"] / 1e9, 30.5, .02); near("read for each word (billion)", q["active"] / 1e9, 3.3, .08)
 near("published 4-bit files (GB)", plan.need(q, 0, 0) / 1e9, 17.18, .02)
 
