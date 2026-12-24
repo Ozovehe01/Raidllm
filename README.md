@@ -484,6 +484,10 @@ With a real graphics card without owning one, through [modal.com](https://modal.
 account there, below 2 dollars for everything by our estimate:
 
 ```bash
+pip install modal
+```
+
+```bash
 modal run tests/laptops.py
 ```
 
