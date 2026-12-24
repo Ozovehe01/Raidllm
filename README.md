@@ -174,8 +174,8 @@ to improve, and raidllm works on each.
 These are ceilings worked out from the memory alone. On the processor, raidllm reaches a little
 under half of them, measured on a test machine.
 
-On a real card, an NVIDIA L4 (300 GB a second, like a good gaming laptop), next to four cores of
-the same rented computer. Milliseconds for one layer of SmolLM2 1.7B:
+Measured on an NVIDIA L4 (300 GB a second, like a good gaming laptop) and on four processor cores
+beside it. Milliseconds for one layer of SmolLM2 1.7B:
 
 | Words read at once | Processor | Card | |
 |---|---|---|---|
@@ -184,12 +184,12 @@ the same rented computer. Milliseconds for one layer of SmolLM2 1.7B:
 | 32 | 26.0 | 1.07 | 24 times |
 | 96 | 77.5 | 1.73 | 45 times |
 
-So long texts and several people gain the most. That a single word takes as long as 32 shows where
-the time went: not into reading memory, but into starting 55 small jobs on the card for every
-layer. Since 0.8.1 it is 15.
+So long texts and several people gain the most. For a single word most of the time goes into starting
+jobs on the card, not into reading memory. raidllm therefore starts as few as it can. By now a single
+word takes 0.42 instead of 0.93.
 
-Whole answers with 0.8.3 on the same rented computer, SmolLM2 1.7B, words (tokens) a second. The
-delay of the network is imitated:
+Whole answers with the same card and processor (version 0.8.3), SmolLM2 1.7B, words (tokens) a second.
+The laptops and the delay of the network between them are imitated:
 
 | | Word by word | With guesses | Correcting a text | Eight people, all together |
 |---|---|---|---|---|
@@ -216,8 +216,8 @@ half of the speed. With `/one` before choosing the model, one person has the who
 **Read less.** Weights take about 5 bits instead of 16. In a model made of experts only a tenth is
 read for each word: Qwen3 30B with experts reads 1.9 GB, less than half of the 8B model.
 
-**Get more words out of one reading.** A second word in the same pass costs a processor only about
-14% more, a card about 5%. So a small model guesses the next words, and the large one
+**Get more words out of one reading.** A second word in the same pass costs much less than the
+first, on a card nearly nothing. So a small model guesses the next words, and the large one
 checks several at once. Wrong guesses are thrown away: the answer is word for word the same. And
 the words of several people travel together.
 
@@ -225,21 +225,16 @@ Guessing can also cost time. raidllm works out from the times it measures how ma
 whether to send them ahead or along with the next word; if none pay, it does not guess.
 `tests/pace.py` imitates that. Two things make a guess cheap:
 
-- **The small model is calculated in one go** instead of in some 200 steps. On the rented computer a
-  guess took 26 ms before and takes 7 ms now.
+- **The small model is calculated in one go** instead of in some 200 steps. On four cores a guess
+  takes 7 ms that way, and 26 ms step by step.
 - **Copied text needs no small model.** When you have a letter corrected or a program changed, much of
   the answer stands above already. If the last eight words (tokens) appeared before, raidllm guesses
   that it goes on the same way. With fewer words in common the small model guesses better.
 
-The run on the real card also showed what 0.8.3 did worse than 0.8.2: long texts were read at half the
-speed with a card, because the small model read them too and kept the leader busy, and eight people
-without a card got 39 words a second instead of 51. Changed in 0.8.4, not yet measured on a real card:
-
-- The small model reads only as much of a long text as pays, in short pieces.
-- Every device measures what one more word costs it, where one number was assumed for all.
-- A card calculates the attention for several words in one job. On the rented card that takes 0.10
-  instead of 0.52 ms for eight words. Each word has to get exactly the same result as alone; whether a
-  card can promise that is tested on every start, and if not, each word gets its own job.
+Every device measures what one more word costs it. The small model reads only as much of a long text
+as pays, in short pieces. A card calculates the attention for several words in one job, if a test on
+every start shows that each word gets exactly the same result as alone. These three are new in 0.8.4
+and not yet in the table above.
 
 The first start after an update can need about 15 seconds to prepare the small model for your processor.
 That happens in the background and is kept in `~/.raidllm/compiled`.
@@ -415,17 +410,10 @@ load, for example after a loss.
 
 ## Limits
 
-Gone since version 0.7: it uses graphics cards, `/quit` on the main computer no longer ends the
-session for everyone, and guessing ahead works with several answers at once. Gone since 0.8.0: when a
-computer that did all the work was lost, the answer could stand still for five minutes.
-
-Still there:
-
 - **Not tried on real laptops yet.** Tested with SmolLM2 1.7B, Qwen3 8B and Qwen3 30B with
   experts, as separate processes on one Linux machine, takeovers also with a separate virtual
-  network for each. Not on Windows, on a Mac or over real Wi-Fi. A real NVIDIA card was used in a
-  rented computer. That run found the five minutes mentioned above, and with 0.8.1 the same test
-  passed there. The other models are checked against their published files but were not run.
+  network for each. Not on Windows, on a Mac or over real Wi-Fi. The only graphics card tried
+  is an NVIDIA L4. The other models are checked against their published files but were not run.
 - Models made of experts do not use graphics cards.
 - New computers can only be paired while the original main computer is there, because only it
   keeps the list of who is trusted. Those already paired can come and go at any time.
@@ -492,8 +480,8 @@ RAIDLLM_HOME=~/.raidllm python tests/page.py many
 RAIDLLM_HOME=~/.raidllm python tests/page.py own
 ```
 
-With graphics cards, on a rented computer at [modal.com](https://modal.com). It uses your account
-there, below 2 dollars for everything by our estimate:
+With a real graphics card without owning one, through [modal.com](https://modal.com). It uses your
+account there, below 2 dollars for everything by our estimate:
 
 ```bash
 modal run tests/laptops.py
