@@ -84,6 +84,7 @@ class Card:
         self.dev, self.name, self.limit, self.shared, self.pretend = torch.device(kind), name, limit, shared, kind == "cpu"
         self.exact = torch.float32 if kind == "mps" else DT      # what its inner loop calculates with
         self.flip, self._rate = False, None
+        self.joint = True                     # attention for several words in one job; see cuts and trial
 
     def free(self):
         """Bytes we may use, leaving some for the screen and for calculating."""
@@ -147,6 +148,29 @@ class Card:
         rest = torch.tensor([1.0, 0.0], device=self.dev).view(2, 1, 1, 1).expand(2, len(cos), c.kvh, c.hd)
         return torch.cat([t, rest], 2).unbind(0)
 
+    def cuts(self, cuts, ctx, c):
+        """The attention jobs for the words of one conversation, see Slice.forward: [(first row,
+        last row, how much memory they look at, mask)]. Words that come one by one can share a
+        job if each gets the same result as alone. For that all look at memory of the same
+        length, in steps of 64, and a mask hides what comes after them."""
+        out = []
+        for b, f, m, mask in cuts:
+            size = min(ctx, -(-m // 64) * 64)
+            if mask is not None:
+                out.append([b, f, m, mask])
+            elif not self.joint:
+                out.append([b, f, m, None])
+            elif out and isinstance(out[-1][3], list) and out[-1][2] == size:
+                out[-1][1] = f
+                out[-1][3].append(m)
+            else:
+                out.append([b, f, size, [m]])
+        for x in out:
+            if x[3] is not None:
+                see = torch.arange(x[2]) < torch.tensor(x[3])[:, None] if isinstance(x[3], list) else x[3]
+                x[3] = torch.zeros(see.shape, dtype=DT).masked_fill(~see, float("-inf")).repeat(c.h // c.kvh, 1).to(self.dev)
+        return out
+
     def _short(self, f, *a):
         """f(*a) in the short number format. An NVIDIA card converts while it writes, without another job."""
         if self.dev.type == "cuda":
@@ -167,10 +191,15 @@ class Card:
             kv[:, :, p:p + n] = new[:, :, r:e]
             K, V = kv[0, :, base:p + n], kv[1, :, base:p + n]
             for b, f, m, mask in cuts:
-                k, v, own = K[None, :, :m], V[None, :, :m], shared > 1 and mask is None and self.dev.type != "mps"
+                if mask is not None:          # heads that share a memory are asked as if they were more words
+                    k, v = (kv[j, :, base:base + m][:, None] for j in (0, 1))
+                    y = F.scaled_dot_product_attention(q[:, b:f].reshape(c.kvh, 1, -1, c.hd), k, v, attn_mask=mask).view(c.h, f - b, c.hd)
+                    a.append(y.transpose(0, 1).reshape(f - b, c.h * c.hd))
+                    continue
+                k, v, own = K[None, :, :m], V[None, :, :m], shared > 1 and self.dev.type != "mps"
                 if shared > 1 and not own:
                     k, v = k.repeat_interleave(shared, 1), v.repeat_interleave(shared, 1)
-                y = F.scaled_dot_product_attention(q[None, :, b:f], k, v, attn_mask=mask, enable_gqa=own)[0]
+                y = F.scaled_dot_product_attention(q[None, :, b:f], k, v, enable_gqa=own)[0]
                 a.append(y.transpose(0, 1).reshape(f - b, c.h * c.hd))
         x = x + w["o"].multiply(a[0] if len(a) == 1 else torch.cat(a))
         g, u = w["gu"].multiply(F.rms_norm(x, (c.d,), w["n2"], c.eps)).chunk(2, -1)
@@ -218,6 +247,14 @@ def middle(f, n=7):
     return sorted(ts)[n // 2]
 
 
+def _alike(m):
+    """Does a word get exactly the same result with others in one job as alone? Answers must
+    not depend on what was calculated with them, and not every card can promise that."""
+    x = torch.randn(16, m.cfg.d, generator=torch.Generator().manual_seed(3)).to(DT)
+    return all(torch.equal(m.forward(x[:n], at)[i], m.forward(x[i:i + 1], at + i)[0])
+               for at, n in ((8, 2), (40, 16), (55, 16), (501, 5), (900, 16)) for i in range(n))
+
+
 def trial(path, words=4):
     """Work out a real layer on the card, for so many words at once. Returns (card, seconds for
     a layer, what one more word costs compared to the first), or (None, 0, 0) if the
@@ -227,11 +264,12 @@ def trial(path, words=4):
     if not card:
         return no
     try:
-        a, b = Slice(path, 0, 1, 64, torch.float32), Slice(path, 0, 1, 64, torch.float32, card=card, fast=1)
+        a, b = Slice(path, 0, 1, 1024, torch.float32), Slice(path, 0, 1, 1024, torch.float32, card=card, fast=1)
         x = torch.randn(8, a.cfg.d, generator=torch.Generator().manual_seed(2)).to(DT)
         y, z = (m.forward(x, 0).float() - x.float() for m in (a, b))
         if not (y - z).norm() < 0.1 * y.norm():
             return no
+        card.joint = card.joint and _alike(b)
         slow = middle(lambda: a.forward(x[:words], 8))
         one, sec, eight = (middle(lambda: b.forward(x[:n], 8, [0] * 8)) / 8 for n in (1, words, 8))      # one transfer for several layers, as in real work
         more = min(0.5, max(0.01, (eight / one - 1) / 7))

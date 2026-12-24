@@ -188,18 +188,18 @@ So long texts and several people gain the most. That a single word takes as long
 the time went: not into reading memory, but into starting 55 small jobs on the card for every
 layer. Since 0.8.1 it is 15.
 
-Whole answers with 0.8.2 on the same rented computer, SmolLM2 1.7B, words (tokens) a second. The
+Whole answers with 0.8.3 on the same rented computer, SmolLM2 1.7B, words (tokens) a second. The
 delay of the network is imitated:
 
-| | One person | Eight people, all together |
-|---|---|---|
-| Three laptops without a card, Wi-Fi | 16 | 51 |
-| The card is in a helper, Wi-Fi | 46 | |
-| The card is in a helper, cable | 65 | |
-| The card is in the leader | 76 | 229 |
+| | Word by word | With guesses | Correcting a text | Eight people, all together |
+|---|---|---|---|---|
+| Three laptops without a card, Wi-Fi | 10 | 18 | 32 | 39 |
+| The card is in a helper, Wi-Fi | 45 | 64 | 92 | |
+| The card is in a helper, cable | 63 | 69 | 103 | |
+| The card is in the leader | 75 | 84 | 112 | 224 |
 
 When the computer with the card was lost in the middle of an answer, the others went on after
-2.4 seconds.
+2.3 seconds.
 
 Of the 36 layers of this model, a card with 8 GB holds all, with room for about four
 conversations. One with 6 GB holds all with a single conversation, one with 4 GB about 22. raidllm
@@ -223,28 +223,26 @@ the words of several people travel together.
 
 Guessing can also cost time. raidllm works out from the times it measures how many guesses pay, and
 whether to send them ahead or along with the next word; if none pay, it does not guess.
-`tests/pace.py` imitates that. On the rented computer (0.8.2) three laptops without a card became 66%
-faster by guessing. With the card in the leader it made no guesses at all: one took too long compared
-to the card.
+`tests/pace.py` imitates that. Two things make a guess cheap:
 
-Since 0.8.3 a guess costs less, in two ways:
-
-- **The small model is calculated in one go** instead of in some 200 steps. On our test computer with
-  four cores a guess took 25 ms before and takes 7 ms now.
+- **The small model is calculated in one go** instead of in some 200 steps. On the rented computer a
+  guess took 26 ms before and takes 7 ms now.
 - **Copied text needs no small model.** When you have a letter corrected or a program changed, much of
   the answer stands above already. If the last eight words (tokens) appeared before, raidllm guesses
   that it goes on the same way. With fewer words in common the small model guesses better.
 
-Measured on that test computer without a card, SmolLM2 1.7B, words a second:
+The run on the real card also showed what 0.8.3 did worse than 0.8.2: long texts were read at half the
+speed with a card, because the small model read them too and kept the leader busy, and eight people
+without a card got 39 words a second instead of 51. Changed in 0.8.4, not yet measured on a real card:
 
-| | Word by word | With guesses | Correcting a text |
-|---|---|---|---|
-| One device | 3.9 | 5.4 | 9.6 |
-| Three devices | 3.5 | 6.7 | 13.1 |
+- The small model reads only as much of a long text as pays, in short pieces.
+- Every device measures what one more word costs it, where one number was assumed for all.
+- A card calculates the attention for several words in one job. On the rented card that takes 0.10
+  instead of 0.52 ms for eight words. Each word has to get exactly the same result as alone; whether a
+  card can promise that is tested on every start, and if not, each word gets its own job.
 
-How much 0.8.3 helps with a real card has not been measured yet. The first start after an update needs
-about 15 seconds to prepare the small model for your processor. That happens in the background and
-is kept in `~/.raidllm/compiled`.
+The first start after an update can need about 15 seconds to prepare the small model for your processor.
+That happens in the background and is kept in `~/.raidllm/compiled`.
 
 Which cards work:
 
@@ -464,6 +462,10 @@ python tests/plan.py
 
 ```bash
 python tests/pace.py
+```
+
+```bash
+RAIDLLM_HOME=~/.raidllm python tests/cards.py
 ```
 
 ```bash

@@ -343,7 +343,7 @@ class Session:
         cfg = Config(self.path)
         if cfg.experts:
             return self._ready_experts(cfg)
-        dt, sec = best_dtype(self.path)
+        dt, sec, each = best_dtype(self.path)
         size = os.path.getsize(layer_file(self.path, 0)) * (2 if dt != DT and not is_q4(self.path) else 1)
         per = size + 2 * cfg.kvh * cfg.hd * self.size * (2 if dt == DT else 4)
         cap = int(min(cfg.L, usable(free_ram()) // per))
@@ -356,7 +356,7 @@ class Session:
             fast = min(fast, cap)
         self.log = torch.zeros(self.size, cfg.d, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
-        self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap, fast=fast, fms=csec * 1000, more=more))
+        self.head.send(dict(t="ready", mid=self.mid, ms=sec * 1000, cap=cap, fast=fast, fms=csec * 1000, more=more, each=each))
         self.say(f"Ready. Room for {cap} of {cfg.L} layers" + (f", {fast} of them on the graphics card ({card.name})." if fast else "."))
 
     def _on_card(self):

@@ -41,7 +41,7 @@ class Inbox:
 class Dev:
     """layers: how many; ms: for one of them with four words at once, as it is measured; more: what one more word adds."""
 
-    def __init__(s, id, layers, ms, card, more): s.id, s.lo, s.hi, s.n, s.ms, s.cap, s.fast, s.fms, s.more, s.fit = id, 0, layers, layers, ms, layers, layers if card else 0, ms, more, None
+    def __init__(s, id, layers, ms, card, more): s.id, s.lo, s.hi, s.n, s.ms, s.cap, s.fast, s.fms, s.more, s.each, s.fit = id, 0, layers, layers, ms, layers, layers if card else 0, ms, more, more, None
     def join(s, world, next): s.w, s.next, s.conn, s.jobs, s.works, s.gens = world, next, s, [], False, {}
     def send(s, msg, x=None):
         s.w.clock.at(s.w.clock.now + s.w.lat, lambda: s.got(msg, x))
@@ -75,7 +75,7 @@ class World:
         h.ctx, h.eos, h.gen, h.frame, h.epoch, h.flight, h.sent_at, h.spares = 1536, -1, 0, 0, 0, {}, 0, []
         h.lanes = [Lane(i, h.ctx) for i in range(lanes)]; h.lane = h.lanes[0]; h.inq = Inbox(s.clock)
         h._join_step = h._replicate = h._check = h.tick = lambda *a: None
-        h.ends = s; h.drafter = s; s.cfg = s; s.d = 1; s.sec = guess / 1000
+        h.ends = s; h.drafter = s; s.cfg = s; s.d = 1; s.sec = guess / 1000; s.per = .4 * s.sec
         h._fresh()
     def embed(s, toks): return torch.tensor(toks, dtype=torch.float32).view(-1, 1)
     def logits(s, x):
@@ -95,8 +95,8 @@ class World:
         return sum(t0 < x <= t1 for l in ls for x in l.stamps) / (t1 - t0)
 
 
-def CARD(n, ms=.6): return n, ms, True, .1
-def CPU(n, ms=4): return n, ms * 1.42, False, .14
+def CARD(n, ms=.6, more=.03): return n, ms, True, more
+def CPU(n, ms=4, more=.25): return n, ms * (1 + 3 * more), False, more
 
 
 CASES = [("a card in the leader", [CARD(24)], .05), ("a card, cable", [CARD(24)], .3), ("a card, Wi-Fi", [CARD(24)], 3), ("two cards, cable", [CARD(12)] * 2, .3), ("two cards, Wi-Fi", [CARD(12)] * 2, 3),

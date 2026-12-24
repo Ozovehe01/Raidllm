@@ -58,6 +58,7 @@ class Dev:
         self.lo = self.hi = 0
         self.ms, self.cap, self.info = 1.0, 0, info       # ms: for a layer on its processor
         self.fast, self.fms, self.more = 0, 0.0, 0.0      # layers that fit on its graphics card, ms for one there, and what one more word adds
+        self.each = 0.25                      # what one more word adds on its processor, compared to the first
         self.links, self.progress, self.failed, self.direct = set(), None, None, True
         self.seen, self.gap, self.gone = time.monotonic(), 0.0, False
         self.keep_log, self.last = False, {}
@@ -403,7 +404,7 @@ class Head:
             m = dict(t="state", term=self.term, gen=self.gen, leader=self.uid, many=self.many, lanes=news)
             if full:
                 m.update(epoch=self.epoch, mid=self.mid, model=self.model, ctx=self.ctx, count=len(self.lanes), nid=self.nid,
-                         layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms, fast=d.fast, fms=d.fms, more=d.more,
+                         layout=[dict(id=d.id, uid=d.uid, name=d.name, lo=d.lo, hi=d.hi, cap=d.cap, ms=d.ms, fast=d.fast, fms=d.fms, more=d.more, each=d.each,
                                       keep_log=d.keep_log, addr=d.addr, room=d.room, dense=d.dense, size=d.size,
                                       fit=d.fit, guards=[(h.id, lo, hi) for h, lo, hi in self.guards.get(d.id, ())])
                                  for d in self.devs + [d for d in self.spares if d.fit is None and not self.is_dead(d)]])
@@ -439,7 +440,7 @@ class Head:
                 name = self.door.name if x["uid"] == self.uid else self.names.get(x["uid"], x["name"])
                 d = Dev(x["id"], _Gone(), name, 0, {}, x["uid"])
                 d.lo, d.hi, d.cap, d.ms, d.gone = x["lo"], x["hi"], x["cap"], x["ms"], True
-                d.fast, d.fms, d.more = x["fast"], x["fms"], x.get("more", 0.0)
+                d.fast, d.fms, d.more, d.each = x["fast"], x["fms"], x.get("more", 0.0), x.get("each", 0.25)
             else:
                 k = d.kept
                 d.experts({**x, **k.get("experts", {})})
@@ -599,7 +600,7 @@ class Head:
             if x and kept and kept["mid"] == self.mid:      # it followed us here, layers and memory included
                 d = conn.dev = Dev(x["id"], conn, name, msg["port"], info, uid)
                 d.lo, d.hi, d.cap, d.ms, d.keep_log, d.kept = x["lo"], x["hi"], x["cap"], x["ms"], x["keep_log"], kept
-                d.fast, d.fms, d.more = x["fast"], x["fms"], x.get("more", 0.0)
+                d.fast, d.fms, d.more, d.each = x["fast"], x["fms"], x.get("more", 0.0), x.get("each", 0.25)
                 conn.send(dict(t="welcome", id=d.id, term=self.term))
                 self.known[d.id] = d
             else:
@@ -677,7 +678,7 @@ class Head:
                 if self.current and msg["mid"] == self.current["mid"]:
                     if t == "ready":
                         d.ms, d.cap = max(msg["ms"], 0.01), msg["cap"]
-                        d.fast, d.fms, d.more = msg.get("fast", 0), msg.get("fms", 0.0), msg.get("more", 0.0)
+                        d.fast, d.fms, d.more, d.each = msg.get("fast", 0), msg.get("fms", 0.0), msg.get("more", 0.0), msg.get("each", 0.25)
                         d.experts(msg)
                         d.every = self.every
                     if not d.cap:
@@ -1413,7 +1414,7 @@ class Head:
         """Seconds for a frame of n words: on the slowest device, and on all of them one after the other."""
         out = []
         for d in self.devs:
-            more = 0.14 if d.n > on_card(d) else d.more or 0.05                # what one more word costs, compared to the first (measured)
+            more = d.each if d.n > on_card(d) else d.more or 0.05              # what one more word costs, compared to the first (measured)
             out.append(took(d.n, d) / 1000 / (1 + 3 * more) * (1 + more * (n - 1)))      # it was measured with four words
         return max(out), sum(out)
 
@@ -1461,7 +1462,10 @@ class Head:
             p, guess = self._right(l), 0 if self._copies(l) else self.drafter.takes(1)
             ways = [(self._one(g, p, guess), (g, 1 + g, 1)) for g in range(8 if guess else 16)]
             ways += [(self._stream(k, f, p, guess), (0, k, f)) for k in range(1, 6) for f in range(2, len(self.devs) + 2)]
-            l.plan = now, max(ways)[1]
+            best = max(ways)
+            l.plan = now, best[1]
+            if guess:                         # reading must pay as well, say within 200 words
+                self.drafter.most = int(200 * (1 / self._one(0, p, guess) - 1 / best[0]) / (self.drafter.per or 0.4 * guess))
         return l.plan[1]
 
     def _one(self, g, p, guess):
@@ -1501,6 +1505,7 @@ class Head:
         """Guess the next word of everybody who has too few guesses, all in one go. If
         devices would be idle, send guesses on trust."""
         D, writers = len(self.devs), [l for l in busy if l.sent >= l.place]
+        self.drafter.most = None
         more, few = self._worth(len(busy)), len(busy) < D        # few: devices have nothing to do
         room = [l for l in writers if l.mode != "plain" and len(l.T) + len(l.guess) < self.ctx - 8]
         ahead = {l.i: len(l.T) + len(l.guess) - l.sent for l in room}

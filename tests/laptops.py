@@ -57,7 +57,7 @@ def card(name):
     sys.path.insert(0, "/app")
     import torch
     from raidllm import cards, fetch, q4, whole
-    from raidllm.model import Config, Drafter, Slice
+    from raidllm.model import Config, Drafter, Slice, best_dtype
     torch.set_num_threads(CORES)
     q4.warmup(CORES)
     c, path = cards.find(), fetch.folder(name)
@@ -84,6 +84,8 @@ def card(name):
                 m.forward(x[:n], 96 if n < 32 else 0, [0, 1, 2, 3] * (4 if who == "card" else 1))
                 ts.append((time.perf_counter() - t) / (16 if who == "card" else 4) * 1000)
             out[f"{who}: ms a layer for {n}"] = round(sorted(ts)[len(ts) // 2], 3)
+    _, sec, more = cards.trial(path)
+    out["one attention job for several words"], out["one more word costs, card"], out["one more word costs, processor"] = c.joint, round(more, 3), round(best_dtype(path)[2], 3)
     small = fetch.folder(fetch.CATALOG[name]["guesser"])
     for who, on in (("processor", {}), ("card", dict(card=c, fast=99))):
         m = Slice(small, 0, Config(small).L, 256, torch.float32, **on)
@@ -160,4 +162,4 @@ def main(model="smollm2-1.7b", only=""):
         print(f"\n=== {title} ({model}): exit {code}, {sec} s")
         print("\n".join(x[:300] for x in text.splitlines()[-14:]), flush=True)
     print(f"\n=== In short, words a second ({model})\n" + "\n".join(lines), flush=True)
-    print("\n=== In short, milliseconds\n" + "\n".join(f"{k} {v}" for k, v in found.items() if "guess" in k or "for 1" in k or k.startswith("job") or k.startswith("at once")), flush=True)
+    print("\n=== In short, milliseconds\n" + "\n".join(f"{k} {v}" for k, v in found.items() if "guess" in k or "one " in k and not k.startswith("job") or "for 1" in k or k.startswith("job") or k.startswith("at once")), flush=True)

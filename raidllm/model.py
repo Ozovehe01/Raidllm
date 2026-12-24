@@ -225,7 +225,7 @@ class Slice:
             if card is not here:              # from the processor to the card, or back
                 here, dev, turn = card, card.dev if card else torch.device("cpu"), card and card.turns(co, si, c)
                 x = x.to(dev, card.exact if card else dt)
-                parts = [(*q, [(b, f, m, mask if mask is None else mask.to(dev)) for b, f, m, mask in cuts]) for *q, cuts in on_cpu]
+                parts = [(*q, card.cuts(cuts, self.ctx, c)) for *q, cuts in on_cpu] if card else on_cpu
             if card:
                 x = card.work(c, w, x, turn, self.kv[i], parts).to(DT).to(card.exact)
                 continue
@@ -265,22 +265,26 @@ def dense_ram(cfg, ctx):
 
 
 def best_dtype(path):
-    """Time one real layer. Returns (dtype, seconds per layer for a 4-token chunk)."""
+    """Time one real layer. Returns (dtype, seconds for four words, what one more word
+    costs compared to the first)."""
     out = []
     for dt in (torch.float32,) if is_q4(path) else (DT, torch.float32):
         m = Slice(path, 0, 1, 64, dt)
-        x = torch.randn(4, m.cfg.d).to(DT)
+        x = torch.randn(8, m.cfg.d).to(DT)
         m.forward(x, 0)
-        ts = []
-        for _ in range(7):
-            t = time.perf_counter()
-            m.forward(x, 4)
-            ts.append(time.perf_counter() - t)
-            if sum(ts) > 1.5:
-                break
-        out.append((sorted(ts)[len(ts) // 2], dt))
-    out.sort(key=lambda z: z[0])
-    return out[0][1], out[0][0]
+
+        def sec(n):
+            ts = []
+            for _ in range(7):
+                t = time.perf_counter()
+                m.forward(x[:n], 8)
+                ts.append(time.perf_counter() - t)
+                if sum(ts) > 1.5:
+                    break
+            return sorted(ts)[len(ts) // 2]
+        out.append((sec(4), dt, min(0.6, max(0.05, (sec(8) / sec(1) - 1) / 7))))
+    sec, dt, each = min(out, key=lambda z: z[0])
+    return dt, sec, each
 
 
 class Ends:
@@ -339,6 +343,7 @@ class Drafter:
         self.ends = Ends(path, card=card)
         self.s = Slice(path, 0, self.ends.cfg.L, ctx, self.ends.dt, card=card, fast=self.ends.cfg.L if card else 0)
         self.size, self.sec, self.whole = ctx, 0.0, None
+        self.per, self.most = 0.0, None       # seconds to read a word of a text; how many are worth reading
         self.seats(1)
         if self.ends.dt == torch.float32 and is_q4(path):
             from . import whole
@@ -391,6 +396,8 @@ class Drafter:
         if len(toks) - o > room - 16 or same <= 0 and o:
             o, same = max(0, len(toks) - room // 2) if len(toks) > room - 16 else 0, 0
         same = min(same, len(toks) - o - 1)
+        if self.most is not None and len(toks) - o - same > max(16, self.most):      # the end of it is enough
+            o, same = len(toks) - max(16, self.most), 0
         self.fed[i] = o, fed[:same] if same else []
         return same, toks[o + same:]
 
@@ -407,10 +414,14 @@ class Drafter:
             if out[i] is not None:
                 continue
             pos, new = self._new(i, toks)
-            while len(new) > 128:             # a long text, in pieces so that we can be interrupted
-                self.s.forward(self.ends.embed(new[:128]), i * self.s.ctx + pos)
-                self.fed[i][1].extend(new[:128])
-                pos, new = pos + 128, new[128:]
+            size = 128 if self.ends.card else 16
+            while len(new) > size:            # a long text, in short pieces: results may be waiting for us
+                t0, x, segs = time.perf_counter(), self.ends.embed(new[:size]), [(i * self.s.ctx + pos, size)]
+                self.whole(x, segs, []) if self.whole else self.s.forward(x, segs)
+                per = (time.perf_counter() - t0) / size
+                self.per += (per - self.per) * (0.2 if self.per else 1)
+                self.fed[i][1].extend(new[:size])
+                pos, new = pos + size, new[size:]
                 if tick():
                     break
             else:

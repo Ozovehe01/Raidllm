@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "raidllm"
-version = "0.8.3"
+version = "0.8.4"
 description = "Run one language model across your own devices, and survive losing one mid-answer."
 readme = "README.md"
 license = { file = "LICENSE" }
