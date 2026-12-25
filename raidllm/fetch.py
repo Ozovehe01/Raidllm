@@ -6,9 +6,9 @@ once used, so a 16 GB model never needs 16 GB of disk.
 """
 import hashlib, json, os, re, sys, time, urllib.request
 import torch
+from safetensors.torch import save_file
 
 from .disk import swap
-from safetensors.torch import save_file
 
 HOME = os.environ.get("RAIDLLM_HOME", os.path.join(os.path.expanduser("~"), ".raidllm"))
 CATALOG = json.load(open(os.path.join(os.path.dirname(__file__), "catalog.json")))
