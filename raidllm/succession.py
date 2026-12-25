@@ -17,6 +17,7 @@ latest to take over.
 """
 import hashlib, hmac, os, threading, time
 from . import fetch, net
+from .disk import swap
 
 
 def cid(uid):
@@ -327,7 +328,7 @@ class Standby:
             j["out"].close()
             j["at"] = 0
             if j["hash"].hexdigest() == digest:
-                os.replace(p + ".part", p)
+                swap(p + ".part", p)
                 j["todo"].pop(0)
         self._ask(conn)
 

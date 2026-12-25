@@ -13,6 +13,7 @@ import hashlib, os, queue, secrets, shutil, tempfile, threading, time
 from itertools import groupby
 import psutil, torch
 from . import cards, experts, fetch, net
+from .disk import swap
 from .succession import Watchdog, knock, seek
 from .model import Config, Slice, Weights, best_dtype, block, dense_ram, is_q4, layer_file, valid_prefix, DT
 
@@ -333,7 +334,7 @@ class Session:
                 os.remove(p + ".part")
                 self.say("The model arrived damaged. Reconnecting to try again.")
                 return self.stop()
-            os.replace(p + ".part", p)
+            swap(p + ".part", p)
         if self.got >= self.need:
             self.do_bench(dict(mid=self.mid), None)
         else:

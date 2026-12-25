@@ -5,6 +5,8 @@ branch, and nothing is overwritten.
 """
 import json, os, re, secrets, threading, time
 
+from .disk import swap
+
 ID = re.compile(r"[a-z0-9]{6,40}")
 RANK = dict(queued=0, busy=1, stopped=2, failed=2, done=3)
 META = ("title", "pin", "leaf", "text", "salt")
@@ -53,7 +55,7 @@ class Chats:
             fd = os.open(p + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             with os.fdopen(fd, "w", encoding="utf-8") as f:
                 json.dump(c, f, ensure_ascii=False)
-            os.replace(p + ".part", p)
+            swap(p + ".part", p)
 
     # ---- changing
     def begin(self, id):
