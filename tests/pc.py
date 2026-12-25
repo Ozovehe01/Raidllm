@@ -85,7 +85,8 @@ class Pc:
     def words(s, nid, n, t=60): s.until(lambda: len(s.live.get(nid, "").split()) > n, t, "no words came"); return s.live[nid]
     def done(s, cid, nid, *states, t=90): return s.until(lambda: (n := s.node(cid, nid)) and n["state"] in (states or ("done", "stopped", "failed")) and n, t, lambda: f"the answer never ended, {len(s.when.get(nid, ()))} pieces came, {s.speed(nid)}")
     def speed(s, nid):
-        w = s.when.get(nid, [0]); return f"{sum(x > w[-1] - 10 for x in w) / 10:.1f} pieces a second in the last ten seconds"
+        w = s.when.get(nid) or [time.monotonic()]; now, first = time.monotonic(), w[0]
+        return f"{len(s.live.get(nid, '').split())} words; pieces in every ten seconds since the first: {[sum(t <= x - first < t + 10 for x in w) for t in range(0, int(now - first) + 1, 10)]}; load {[round(x, 1) for x in os.getloadavg()] if hasattr(os, 'getloadavg') else '?'}; ends with {s.live.get(nid, '')[-80:]!r}"
     def gap(s, nid):
         """The longest silence within an answer."""
         w = s.when[nid]; return max((b - a for a, b in zip(w, w[1:])), default=0)

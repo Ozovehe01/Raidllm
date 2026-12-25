@@ -277,7 +277,10 @@ class Shelf:
         self.card, self.store, self.most, self.have = card, store, most, {}      # (layer, expert): its matrices, oldest use first
 
     def get(self, layer, e):
-        k = layer, e
+        k, keep = (layer, e), self.store.pinned
+        if keep and (layer, e // experts.STRIPE) not in keep:      # only passing through: next time it
+            self.have.pop(k, None)            # would come from a processor, which rounds differently
+            return None
         if k in self.have:
             self.have[k] = self.have.pop(k)
         elif k in self.store.ram and self.most:

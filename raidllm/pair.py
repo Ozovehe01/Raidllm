@@ -6,7 +6,7 @@ and an eavesdropper learns nothing to try offline. Wrong attempts slow further
 ones down and change the code, and a person still has to approve the device.
 Paired devices then share a long random key and never need the code again.
 """
-import hashlib, json, os, secrets, socket, struct, threading, time
+import hashlib, json, os, secrets, socket, struct, sys, threading, time
 from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from spake2 import SPAKE2_A, SPAKE2_B
@@ -198,8 +198,8 @@ def pair(addr, code, name, waiting=lambda: None):
 def announce(port, udp_port, info):
     """info() describes the leader. Answer 'is there a main device here?' on the local network."""
     s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-    if os.name == "posix":
-        s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    # one that sleeps on this computer must not keep another from being found
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT if sys.platform == "darwin" else socket.SO_REUSEADDR, 1)
     s.bind(("0.0.0.0", udp_port))
 
     def run():

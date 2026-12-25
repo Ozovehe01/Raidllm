@@ -257,9 +257,15 @@ Which cards work:
 | AMD and Intel | the processor is used |
 
 Every card first has to calculate a real layer and get the same result as the processor, apart
-from rounding, and be faster. If not, it is left alone. Models made of experts still run on
-processors only. To keep the card free, for a game for example, set `RAIDLLM_GPU=off`, or
-`RAIDLLM_GPU_GB=4` to lend 4 GB of it.
+from rounding, and be faster. If not, it is left alone. To keep the card free, for a game for
+example, set `RAIDLLM_GPU=off`, or `RAIDLLM_GPU_GB=4` to lend 4 GB of it.
+
+For Qwen3 30B with experts, an NVIDIA card takes whole layers with all their experts, about
+17 of the 48 on a card with 8 GB. The computer keeps those experts in its own memory as well: from there it
+helps the others. Experts that are elsewhere or still loading come from a processor, so
+nobody waits for the card. This is tested with a pretended card only; how much faster a real one is has not
+been measured. DeepSeek V4 Flash stays on the processors: cards have no fast
+way to multiply weights in the form it is published in.
 
 What helps most, in this order: a laptop with a card, and let it lead (`/here`); two memory
 modules instead of one, which doubles the speed of the memory; plugging in the charger; a cable.
@@ -428,7 +434,7 @@ load, for example after a loss.
   experts, as separate processes on one Linux machine, takeovers also with a separate virtual
   network for each. Not on Windows, on a Mac or over real Wi-Fi. The only graphics card tried
   is an NVIDIA L4. The other models are checked against their published files but were not run.
-- Models made of experts do not use graphics cards.
+- DeepSeek V4 Flash does not use graphics cards, and Qwen3 30B with experts only those from NVIDIA.
 - New computers can only be paired while the original main computer is there, because only it
   keeps the list of who is trusted. Those already paired can come and go at any time.
 - A computer can only take over if leading fits in its memory: 1.5 to 1.8 GB
@@ -437,7 +443,8 @@ load, for example after a loss.
   loss in that moment still loses no text, but the conversation has to be reread.
 - A card rounds a little differently than a processor. When processors take over
   the work of a lost card, no word is lost, but the rest of the answer may be worded differently than it would
-  have been. Between processors it is the same, word for word.
+  have been. The same can happen with experts that were on a card. Between processors it is the same,
+  word for word.
 - With an expert model, a loss before the first copies are finished can leave holes. The
   answer then waits until that computer is back.
 - What the main computer itself had asked stops when it is lost. `Continue` finishes it later.
@@ -464,6 +471,10 @@ python tests/plan.py
 
 ```bash
 python tests/pace.py
+```
+
+```bash
+python tests/kinds.py all
 ```
 
 ```bash

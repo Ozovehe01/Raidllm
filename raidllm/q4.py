@@ -5,6 +5,7 @@ the fly and multiplied as integers. The inner loop is compiled on each device
 for its own processor the first time it is used: with the 8-bit dot-product
 instructions that PCs have, or as portable vector code elsewhere.
 """
+import ctypes
 import glob
 import hashlib
 import os
@@ -102,12 +103,32 @@ def expand(p, s):
 I8, I32, I64, F = ir.IntType(8), ir.IntType(32), ir.IntType(64), ir.FloatType()
 
 
+def _sums():
+    """Can this ARM processor add up four products in one step? The compiler does not always know."""
+    try:
+        if sys.platform == "darwin":          # all of Apple's can
+            can = True
+        elif sys.platform == "win32":
+            can = bool(ctypes.windll.kernel32.IsProcessorFeaturePresent(43))      # PF_ARM_V82_DP_INSTRUCTIONS_AVAILABLE
+        else:
+            can = " asimddp" in open("/proc/cpuinfo").read()
+        if can and not config.CPU_FEATURES:
+            try:
+                known = binding.get_host_cpu_features().flatten()
+            except RuntimeError:
+                known = ""
+            config.CPU_FEATURES = ",".join(filter(None, (known, "+dotprod")))
+        return can
+    except (OSError, AttributeError):
+        return False
+
+
 def _cpu():
     if config.CPU_NAME == "generic":
         return "any"
+    if platform.machine().lower() in ("arm64", "aarch64"):
+        return "arm" if _sums() else "any"
     f = binding.get_host_cpu_features()
-    if f.get("dotprod") or sys.platform == "darwin" and platform.machine() == "arm64":
-        return "arm"
     if f.get("avxvnni") or f.get("avx512vnni") and f.get("avx512vl"):
         return "vnni"
     return "avx2" if f.get("avx2") else "any"
