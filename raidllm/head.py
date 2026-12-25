@@ -327,6 +327,7 @@ class Head:
         self.timeout, self.say = timeout + 2 * net.LAT, say
         self.ends = self.drafter = self.current = None
         self.inq, self.acks, self.arrivals = queue.Queue(), queue.Queue(), queue.Queue()
+        self.pause = 0.0                      # no work is moved before this time
         self.known, self.nid, self.mid, self.lock = {}, 0, 0, threading.RLock()
         self.secret = secrets.token_bytes(32)
         self.epoch, self.gen, self.suspect = 0, 0, None
@@ -945,10 +946,15 @@ class Head:
                 h.conn.send(dict(t="mirror_in", key=k, lo=lo, hi=hi))
                 self._wait(k, [h.id])
                 tg.append(dict(key=k, lo=lo, hi=hi, to=h.id, addr=h.addr))
-            d.conn.send(dict(t="mirror_out", targets=tg, n={l.i: len(l.C) for l in self.lanes}))
+            d.conn.send(dict(t="mirror_out", targets=tg, n=self._sent()))
         self.redo = False
         self.version += 1                     # followers need the new layout
         self._replicate()
+
+    def _sent(self):
+        """How many words of each lane are to be copied. Those on their way count: whoever has worked
+        them out already would leave them out, and the copy would wait for them for ever."""
+        return {l.i: max(len(l.C), l.sent) for l in self.lanes}
 
     def _commit(self):
         """What the memory of each lane has to be, in short."""
@@ -1232,6 +1238,8 @@ class Head:
         if self.redo and self.joining is None:
             self._protect()
         if self.joining is None:
+            if time.monotonic() < self.pause:
+                return
             for d in self.spares:
                 if d.cap and not getattr(d, "resting", None) == self.epoch and (self.wish is None or self.wish[0] is d):
                     where = self.wish[1:] if self.wish else self._placement(d)
@@ -1263,7 +1271,7 @@ class Head:
         if j["step"] == 0:
             if "preload" in d.last and all(k in d.last for k, *_ in j["parts"]):
                 for k, a, b, s in j["parts"]:
-                    s.conn.send(dict(t="mirror_out", add=True, n={l.i: len(l.C) for l in self.lanes},
+                    s.conn.send(dict(t="mirror_out", add=True, n=self._sent(),
                                      targets=[dict(key=k, lo=a, hi=b, to=d.id, addr=d.addr)]))
                 j["step"] = 1
             return
@@ -1281,7 +1289,7 @@ class Head:
             if not short:
                 break
             if time.monotonic() - t0 > 3:     # not converging: try again later
-                self.joining = None
+                self.joining, self.pause = None, time.monotonic() + 30
                 if j["new"]:
                     self.spares.append(d)
                 self.epoch += 1

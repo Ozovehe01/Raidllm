@@ -2,6 +2,9 @@
 # programs, each with its own home, and the main one is killed in the middle of an answer.
 name: test
 on: [push, workflow_dispatch]
+concurrency:
+  group: test-${{ github.ref }}
+  cancel-in-progress: true
 permissions:
   contents: read
 jobs:
@@ -9,7 +12,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-latest]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15, macos-14]
     runs-on: ${{ matrix.os }}
     timeout-minutes: 45
     defaults:
@@ -45,6 +48,11 @@ jobs:
         run: CTX=512 MODEL=deepling python tests/report.py tests/takeover.py main
       - name: three programs, a small ordinary model, the main one is killed
         if: "!cancelled()"
+        run: CTX=512 MODEL=smollm2-135m python tests/report.py tests/takeover.py main
+      - name: the same with slow processors, which use none of their fast instructions
+        if: "!cancelled()"
+        env:
+          NUMBA_CPU_NAME: generic
         run: CTX=512 MODEL=smollm2-135m python tests/report.py tests/takeover.py main
       - name: the main computer sleeps and wakes up
         if: "!cancelled()"
