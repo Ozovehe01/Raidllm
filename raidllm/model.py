@@ -137,10 +137,13 @@ class Slice:
             inv = 1.0 / (c.theta ** (torch.arange(0, c.hd, 2).float() / c.hd))
             ang = torch.outer(torch.arange(ctx).float(), inv)
             self.cos, self.sin = torch.cat([ang, ang], -1).cos(), torch.cat([ang, ang], -1).sin()
-        self.w, self.kv, self.pool, self.seen = {}, {}, None, None
+        self.w, self.kv, self.pool, self.seen, self.shelf = {}, {}, None, None, None
         self.card, self.fast, self.on = card, fast, {}            # on: the card a layer is on, or None
         if c.experts:                         # pool: who works out the experts
             self.pool = pool or experts.Local(experts.Store(path, c, budget))
+            if card:
+                from .cards import Shelf
+                self.shelf = Shelf(card, self.pool.store, fast * c.experts)
         self.tags = torch.full((self.size,), -1, dtype=torch.int32)
         self.load(range(lo, hi))
         self.lo, self.hi = lo, hi
@@ -208,6 +211,8 @@ class Slice:
             self.kv.pop(i, None)
             self.on.pop(i, None)
         if self.card and layers:
+            if self.shelf:
+                self.shelf.drop(set(layers))
             self.card.tidy()
 
     @staticmethod
@@ -254,7 +259,8 @@ class Slice:
                 x = x.to(dev, card.exact if card else dt)
                 parts = [(*q, card.cuts(cuts, self.ctx, c)) for *q, cuts in on_cpu] if card else on_cpu
             if card:
-                x = card.work(c, w, x, turn, self.kv[i], parts).to(DT).to(card.exact)
+                mix = self.pool and (lambda y: card.mix(c, w, i, y, self.shelf, self.pool, self.seen))
+                x = card.work(c, w, x, turn, self.kv[i], parts, mix).to(DT).to(card.exact)
                 continue
             y = rms(x, w["n1"], c.eps)
             q = w["q"].multiply(y).view(total, c.h, c.hd)

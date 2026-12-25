@@ -38,7 +38,11 @@ def weigh(name, devices, ctx, main_free_disk, running=None, lanes=1):
             d.size, d.every = fetch.experts_ram(m), [(0, 0)]
             d.fit, d.room, d.cap = cap, room, int(min(L, room // d.dense))
             d.lead = int(min(L, max(0, room - fetch.head_ram(m, ctx)) // d.dense))
-        elif info.get("card"):                # experts stay with the processor
+            c = info.get("card")
+            if c and not c["shared"] and m.get("form") != "deepseek":      # a second copy of whole layers. See cards.Shelf
+                d.fms = 1.2 * params / max(c["rate"], 1) * 1000 + 2 * CALL
+                d.fast = int(min(d.cap, c["ram"] // (1.12 * per))) if d.fms < d.ms else 0
+        elif info.get("card"):
             c = info["card"]
             d.fast = int(min(L, c["ram"] // (0.65 * params + (per - fetch.weight(m) * params) / 2)))
             d.fms = 1.2 * params / max(c["rate"], 1) * 1000 + CALL

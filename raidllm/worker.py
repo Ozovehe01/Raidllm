@@ -302,7 +302,7 @@ class Session:
         self.m.resize(self.size)
         self.log = torch.zeros(self.size, self.m.cfg.wide, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
-        self.m.fast = self._on_card()
+        self._lend(self._on_card())
         if self.pool:                         # what this frees is for experts
             per = dense_ram(self.m.cfg, self.size)
             self.room = int(max(0, self.free - 2 * per))
@@ -365,8 +365,16 @@ class Session:
         if not self.m.card:
             return 0
         cfg = self.m.cfg
-        weights = os.path.getsize(layer_file(self.path, 0)) * 1.12      # its form is a little larger
+        weights = os.path.getsize(layer_file(self.path, 0)) + (cfg.experts * self.pool.store.size if self.pool else 0)
+        weights *= 1.12                       # its form is a little larger
         return int(self.lent // (weights + 2 * cfg.kvh * cfg.hd * self.size * 2))
+
+    def _lend(self, n):
+        """Put up to n layers on the graphics card, with all their experts."""
+        self.m.fast = n
+        if self.m.shelf:
+            self.m.shelf.most = n * self.m.cfg.experts
+        return n
 
     def _ready_experts(self, cfg):
         """Which layers and which experts we hold are two separate questions."""
@@ -383,14 +391,18 @@ class Session:
         self.pool = experts.Shared(store, self.pid, self._route, lambda m: self.head.send(dict(m, mid=self.mid)), self.files,
                                    lambda p: self.peers.get(p) is not None and self.peers[p].closed)
         self.pool.limit(free, per)
-        self.m = Slice(self.path, 0, 0, self.ctx, torch.float32, pool=self.pool, lanes=self.lanes)
+        # Apple's cards share the memory of the computer, so a second copy would cost what others need
+        card, csec, more = cards.trial(self.path, mixed=True) if cfg.form != "deepseek" and not getattr(cards.find(), "shared", True) else (None, 0, 0)
+        self.m = Slice(self.path, 0, 0, self.ctx, torch.float32, pool=self.pool, lanes=self.lanes, card=card)
+        self.lent = card.free() if card else 0
+        fast = self._lend(min(cfg.L, self._on_card()))
         self.log = torch.zeros(self.size, cfg.wide, dtype=DT)
         self.logtag = torch.full((self.size,), -1, dtype=torch.int32)
         layer = per + cfg.experts * store.size
         ms = 1.2e3 * fetch._params(fetch.CATALOG[self.model]) / speed()
-        self.head.send(dict(t="ready", mid=self.mid, ms=ms, cap=int(min(cfg.L, free // per)), size=store.size * experts.STRIPE,
+        self.head.send(dict(t="ready", mid=self.mid, ms=ms, fast=fast, fms=csec * 1000, more=more, cap=int(min(cfg.L, free // per)), size=store.size * experts.STRIPE,
                             room=self.room, dense=per, fit=int(min(cfg.L, free // layer)), **self.pool.inventory()))
-        self.say(f"Ready. Room for {min(self.room // store.size, cfg.L * cfg.experts)} of {cfg.L * cfg.experts} experts.")
+        self.say(f"Ready. Room for {min(self.room // store.size, cfg.L * cfg.experts)} of {cfg.L * cfg.experts} experts." + (f" {fast} layers with their experts also on the graphics card ({card.name})." if fast else ""))
 
     # ---- compute thread
     def run(self):

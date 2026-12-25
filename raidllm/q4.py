@@ -8,6 +8,8 @@ instructions that PCs have, or as portable vector code elsewhere.
 import glob
 import hashlib
 import os
+import platform
+import sys
 import threading
 import numpy as np
 import torch
@@ -36,6 +38,7 @@ KEPT = _kept()
 if KEPT:
     config.CACHE_DIR = KEPT
 FAST = dict(fastmath=True, nogil=True, cache=bool(KEPT))
+FIXED = dict(FAST, fastmath=False)            # every rounding stays where it is written
 
 
 def sure(compiled):
@@ -103,6 +106,8 @@ def _cpu():
     if config.CPU_NAME == "generic":
         return "any"
     f = binding.get_host_cpu_features()
+    if f.get("dotprod") or sys.platform == "darwin" and platform.machine() == "arm64":
+        return "arm"
     if f.get("avxvnni") or f.get("avx512vnni") and f.get("avx512vl"):
         return "vnni"
     return "avx2" if f.get("avx2") else "any"
@@ -115,25 +120,35 @@ def _vec(t, vals):
     return ir.Constant(ir.VectorType(t, len(vals)), vals)
 
 
-def sums32(b, u, q):
-    """Eight partial sums of 32 products: u 0..15, q -127..127."""
+def sums32(b, u, q, more=None):
+    """Eight sums of four products each, from 32 numbers u 0..15 (up to 24) and q -127..127, on
+    top of more. All processors add up the same four, so rounding cannot differ later."""
     V8i, V16s = ir.VectorType(I32, 8), ir.VectorType(ir.IntType(16), 16)
+    more = more or _vec(I32, [0] * 8)
 
     def call(name, ret, *a):
         f = b.module.globals.get(name) or ir.Function(b.module, ir.FunctionType(ret, [x.type for x in a]), name)
         return b.call(f, a)
     if KIND == "vnni":
-        return call("llvm.x86.avx512.vpdpbusd.256", V8i, _vec(I32, [0] * 8), b.bitcast(u, V8i), b.bitcast(q, V8i))
-    if KIND == "avx2":                        # 15 * 127 * 2 cannot overflow 16 bits
+        return call("llvm.x86.avx512.vpdpbusd.256", V8i, more, b.bitcast(u, V8i), b.bitcast(q, V8i))
+    if KIND == "avx2":                        # 24 * 127 * 2 cannot overflow 16 bits
         two = call("llvm.x86.avx2.pmadd.ub.sw", V16s, u, q)
-        return call("llvm.x86.avx2.pmadd.wd", V8i, two, _vec(ir.IntType(16), [1] * 16))
+        return b.add(more, call("llvm.x86.avx2.pmadd.wd", V8i, two, _vec(ir.IntType(16), [1] * 16)))
     parts = []
-    for k in (0, 16):
-        m, V = _vec(I32, list(range(k, k + 16))), ir.VectorType(I32, 16)
-        p = b.mul(b.zext(b.shuffle_vector(u, u, m), V), b.sext(b.shuffle_vector(q, q, m), V))
-        parts.append(b.add(b.shuffle_vector(p, p, _vec(I32, list(range(0, 16, 2)))),
-                           b.shuffle_vector(p, p, _vec(I32, list(range(1, 16, 2))))))
-    return b.add(*parts)
+    for k in (0, 1):                          # half by half
+        m = _vec(I32, list(range(16 * k, 16 * k + 16)))
+        x, y = b.shuffle_vector(u, u, m), b.shuffle_vector(q, q, m)
+        if KIND == "arm":
+            V4i = ir.VectorType(I32, 4)
+            parts.append(call("llvm.aarch64.neon.sdot.v4i32.v16i8", V4i, b.shuffle_vector(more, more, _vec(I32, list(range(4 * k, 4 * k + 4)))), x, y))
+            continue
+        V = ir.VectorType(I32, 16)
+        p = b.mul(b.zext(x, V), b.sext(y, V))
+        for n in (16, 8):
+            p = b.add(*[b.shuffle_vector(p, p, _vec(I32, list(range(z, n, 2)))) for z in (0, 1)])
+        parts.append(p)
+    p = b.shuffle_vector(*parts, _vec(I32, list(range(8))))
+    return p if KIND == "arm" else b.add(more, p)
 
 
 def _kernel(N):
@@ -302,23 +317,10 @@ def _kernel64(N):
 
             def sums(us, qs):
                 """Eight partial sums of 64 products."""
-                if KIND == "vnni":
-                    t = _vec(I32, [0] * 8)
-                    for u, q in zip(us, qs):
-                        t = call("llvm.x86.avx512.vpdpbusd.256", V8i, t, b.bitcast(u, V8i), b.bitcast(q, V8i))
-                    return t
                 if KIND == "avx2":            # 15 * 127 * 4 cannot overflow 16 bits
                     two = b.add(*[call("llvm.x86.avx2.pmadd.ub.sw", V16s, u, q) for u, q in zip(us, qs)])
                     return call("llvm.x86.avx2.pmadd.wd", V8i, two, _vec(I16, [1] * 16))
-                t = None
-                for u, q in zip(us, qs):
-                    for k in (0, 16):
-                        m, V = _vec(I32, list(range(k, k + 16))), ir.VectorType(I32, 16)
-                        p = b.mul(b.zext(b.shuffle_vector(u, u, m), V), b.sext(b.shuffle_vector(q, q, m), V))
-                        p = b.add(b.shuffle_vector(p, p, _vec(I32, list(range(0, 16, 2)))),
-                                  b.shuffle_vector(p, p, _vec(I32, list(range(1, 16, 2)))))
-                        t = p if t is None else b.add(t, p)
-                return t
+                return sums32(b, us[1], qs[1], sums32(b, us[0], qs[0]))
             pre, loop, done = b.block, b.append_basic_block("loop"), b.append_basic_block("done")
             b.branch(loop)
             b.position_at_end(loop)
@@ -366,7 +368,26 @@ def _u16(typingctx, a):
     return types.CPointer(types.uint16)(types.intp), lambda ctx, b, sig, v: b.inttoptr(v[0], ir.IntType(16).as_pointer())
 
 
-@njit(**FAST)
+@intrinsic
+def _two_to(typingctx, i):
+    """Two to the power of i."""
+    return types.float32(types.int32), lambda ctx, b, sig, v: b.bitcast(b.shl(b.add(v[0], I32(127)), I32(23)), F)
+
+
+@njit(inline="always", fastmath=False)
+def exp(v):
+    """e to the power of v, to seven digits. Every system has its own, which round differently; this one is
+    the same everywhere, and several values fit into one step of the processor."""
+    v = min(max(v, np.float32(-87)), np.float32(87))
+    n = np.floor(v * np.float32(1.44269504) + np.float32(0.5))
+    r = v - n * np.float32(0.693359375) - n * np.float32(-2.12194440e-4)
+    t = np.float32(1.9875691500e-4)
+    for c in (1.3981999507e-3, 8.3334519073e-3, 4.1665795894e-2, 1.6666665459e-1, 5.0000001201e-1, 1.0, 1.0):
+        t = t * r + np.float32(c)
+    return t * _two_to(np.int32(n))
+
+
+@njit(**FIXED)
 def _round64(x, xq, xs, xc):
     for n in range(x.shape[0]):
         for g in range(x.shape[1] // 64):
@@ -385,7 +406,7 @@ def _round64(x, xq, xs, xc):
             xc[n, g] = np.float32(t) * s
 
 
-@njit(**FAST)
+@njit(**FIXED)
 def _rows(w, sb, r0, r1, xq, xs, xc, y, y0):
     """Rows r0..r1 of one matrix times every input, into y[y0:]."""
     N, C, G, out = xq.shape[0], xq.shape[1], xs.shape[1], np.empty(4, np.float32)
@@ -411,7 +432,7 @@ def _matmul64(w, sb, R, xq, xs, xc, y):
         _rows(w, sb, blk * 16, min(R, blk * 16 + 16), xq, xs, xc, y, 0)
 
 
-@njit(parallel=True, **FAST)
+@njit(parallel=True, **FIXED)
 def _experts(addr, off, ff, first, xq, xs, xc, y):
     """The expert stored at addr[j] works on inputs first[j]..first[j + 1]."""
     J, d, BL = len(addr), xq.shape[1], 32
@@ -426,7 +447,7 @@ def _experts(addr, off, ff, first, xq, xs, xc, y):
         _rows(addr[j] + off[2], addr[j] + off[3], r, e, xq[a:b], xs[a:b], xc[a:b], h, a)
         for i in range(a, b):
             for k in range(r, e):
-                h[i, k] *= g[i - a, k] / (np.float32(1) + np.exp(-g[i - a, k]))
+                h[i, k] *= g[i - a, k] / (np.float32(1) + exp(-g[i - a, k]))
     G = ff // 64
     hq, hs, hc = np.empty((P, ff), np.int8), np.empty((P, G), np.float32), np.empty((P, G), np.float32)
     for i in prange(P):

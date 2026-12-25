@@ -28,10 +28,9 @@ from numba.extending import intrinsic
 
 from . import experts as pools
 from .model import Guesser, Weights, choose
-from .q4 import Q4, B, CPU, F, FAST, I32, I64, I8, KIND, _at, _ptr, _u8, _vec, compress, sums32
+from .q4 import Q4, B, CPU, F, FIXED, I32, I64, I8, KIND, _at, _ptr, _u8, _vec, compress, exp, sums32
 
 DT = torch.bfloat16
-FIXED = dict(FAST, fastmath=False)            # every rounding stays where it is written
 DIGITS = 3                                    # the word's number, in steps of 128: exact in bfloat16
 
 
@@ -111,7 +110,7 @@ def _kernel(N, kind):
 
 def _product(kind, size):
     _d1, _d2, _d4 = (_kernel(n, kind) for n in (1, 2, 4))
-    wide = KIND == "vnni"                     # enough registers for four inputs at once
+    wide = KIND in ("vnni", "arm")                     # enough registers for four inputs at once
 
     @njit(parallel=True, **FIXED)
     def product(w, s, x, y):
@@ -197,6 +196,10 @@ def _kernel4(N):
                 return b.shuffle_vector(b.insert_element(u, v, I32(0)), u, _vec(I32, [0] * 8))
 
             def decode(n):
+                if KIND == "arm":
+                    V16b = ir.VectorType(I8, 16)
+                    return b.shuffle_vector(*[call("llvm.aarch64.neon.tbl1.v16i8", V16b, _vec(I8, CODE), b.shuffle_vector(n, n, _vec(I32, list(range(k, k + 16))))) for k in (0, 16)],
+                                            _vec(I32, list(range(32))))
                 if KIND != "any":
                     return call("llvm.x86.avx2.pshuf.b", V32b, _vec(I8, CODE * 2), n)
 
@@ -302,7 +305,7 @@ def _experts(addr, off, ff, first, limit, xq, xs, xc, y):
         for i in range(a, b):
             for k in range(r, e):
                 v = min(g[i - a, k], limit)
-                h[i, k] = max(-limit, min(limit, h[i, k])) * (v / (np.float32(1) + np.exp(-v)))
+                h[i, k] = max(-limit, min(limit, h[i, k])) * (v / (np.float32(1) + exp(-v)))
     G = ff // 64
     hq, hs, hc = np.empty((P, ff), np.int8), np.empty((P, G), np.float32), np.empty((P, G * 2), np.float32)
     for i in prange(P):
@@ -339,7 +342,7 @@ def experts(addr, x, jobs, cfg):
 def _swish(g, u):
     for i in prange(len(g)):
         for k in range(g.shape[1]):
-            u[i, k] *= g[i, k] / (np.float32(1) + np.exp(-g[i, k]))
+            u[i, k] *= g[i, k] / (np.float32(1) + exp(-g[i, k]))
 
 
 def warm(cfg):

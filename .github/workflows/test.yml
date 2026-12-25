@@ -34,6 +34,9 @@ jobs:
       - name: planner
         if: "!cancelled()"
         run: python tests/report.py tests/plan.py
+      - name: every processor rounds the same way
+        if: "!cancelled()"
+        run: python tests/report.py tests/kinds.py speed
       - name: the layers of DeepSeek V4
         if: "!cancelled()"
         run: python tests/report.py tests/deepseek.py
@@ -46,3 +49,8 @@ jobs:
       - name: the main computer sleeps and wakes up
         if: "!cancelled()"
         run: CTX=512 MODEL=smollm2-135m python tests/report.py tests/takeover.py sleep
+      - name: experts on a pretended graphics card
+        if: "!cancelled()"
+        env:
+          RAIDLLM_GPU: pretend:4
+        run: python tests/report.py tests/cards.py smollm2-135m

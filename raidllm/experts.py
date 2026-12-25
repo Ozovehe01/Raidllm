@@ -470,21 +470,29 @@ def share(homes, room, size, layers, per, ram, disk, heir):
 def mix(y, router, cfg, layer, pool, seen=None, chosen=None):
     """One expert layer: y (words, d) -> (words, d). chosen: how much of which experts, if that is known."""
     n, k, y = len(y), cfg.pick, y.to(DT)      # what a helper receives is exactly what we use ourselves
-    if chosen:
-        v, ids = chosen
-    else:
-        v, ids = (y.double() @ router.T).float().softmax(-1).topk(k)
-        ids, order = ids.sort(-1)
-        v = v.gather(1, order)
-        if cfg.norm_pick:
-            v = v / v.sum(-1, keepdim=True)
+    v, ids = chosen or route(y, router, cfg)
     if seen is not None:
         seen(layer, ids)
+    jobs, _, back = deal(ids)
+    out = pool.work(layer, y, jobs)
+    return (out[back].view(n, k, -1).float() * v[..., None]).sum(1)
+
+
+def route(y, router, cfg):
+    """Which experts each word needs, and how much of each."""
+    v, ids = (y.double() @ router.T).float().softmax(-1).topk(cfg.pick)
+    ids, order = ids.sort(-1)
+    v = v.gather(1, order)
+    return v / v.sum(-1, keepdim=True) if cfg.norm_pick else v, ids
+
+
+def deal(ids):
+    """Everything one expert has to do, side by side: ([(expert, words)], the words of all
+    of them in a row, where in that row the first word finds its first expert, and so on)."""
     flat = ids.flatten()
-    by = flat.argsort(stable=True)            # everything one expert has to do, side by side
+    by = flat.argsort(stable=True)
     which, counts = flat[by].unique_consecutive(return_counts=True)
-    rows = (by // k).split(counts.tolist())
-    out = pool.work(layer, y, [(e, r.tolist()) for e, r in zip(which.tolist(), rows)])
+    rows = by // ids.shape[1]
     back = torch.empty_like(by)
     back[by] = torch.arange(len(by))
-    return (out[back].view(n, k, -1).float() * v[..., None]).sum(1)
+    return [(e, r.tolist()) for e, r in zip(which.tolist(), rows.split(counts.tolist()))], rows, back

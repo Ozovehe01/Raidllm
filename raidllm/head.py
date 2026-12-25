@@ -131,7 +131,7 @@ def plan(devs, L):
         raise NoRoom
     n = {d.id: 0 for d in devs}
     for _ in range(L):
-        d = min((d for d in devs if n[d.id] < on_card(d)), key=lambda d: took(n[d.id] + 1, d), default=None) \
+        d = min((d for d in devs if n[d.id] < min(on_card(d), d.cap)), key=lambda d: took(n[d.id] + 1, d), default=None) \
             or min((d for d in devs if n[d.id] < d.cap), key=lambda d: took(n[d.id] + 1, d))
         n[d.id] += 1
     out, at = [], 0

@@ -18,6 +18,8 @@ RAIDLLM_GPU_GB=4       use at most this much of a real one
 import os, threading, time
 import torch, torch.nn.functional as F
 
+from . import experts, q4
+
 DT = torch.bfloat16
 _found, _lock = [], threading.Lock()
 
@@ -108,7 +110,6 @@ class Card:
 
     def matrix(self, *ms):
         """A matrix of the model, moved to the card; or several with the same input as one."""
-        from . import q4
         if self.pretend and not all(hasattr(m, "w") for m in ms):
             return Beside(ms)
         if len({type(m) for m in ms}) > 1:
@@ -136,7 +137,9 @@ class Card:
 
     def layer(self, w):
         """All of a layer. What reads the same words becomes one matrix."""
-        out = {k: v.to(self.dev, self.exact) for k, v in w.items() if isinstance(v, torch.Tensor)}
+        out = {k: v.to(self.dev, self.exact) for k, v in w.items() if isinstance(v, torch.Tensor) and k != "router"}
+        if "router" in w:                     # its experts come one by one, see Shelf
+            return dict(out, qkv=self.matrix(w["q"], w["k"], w["v"]), o=self.matrix(w["o"]), router=w["router"])
         return dict(out, qkv=self.matrix(w["q"], w["k"], w["v"]), o=self.matrix(w["o"]),
                     gu=self.matrix(w["gate"], w["up"]), down=self.matrix(w["down"]))
 
@@ -177,8 +180,36 @@ class Card:
             return f(*a, out=torch.empty(0, dtype=DT, device=self.dev))
         return f(*a).to(DT)
 
-    def work(self, c, w, x, turn, kv, parts):
-        """One layer for the words x, in as few jobs as possible. parts: see Slice.forward."""
+    def mix(self, c, w, i, y, shelf, pool, seen):
+        """One expert layer, see experts.mix. The processor chooses the experts, the card works them
+        out. Those that are not on it yet are worked out as if there were no card."""
+        n, k, y = len(y), c.pick, y.to(DT)
+        near = y.to("cpu")
+        v, ids = experts.route(near, w["router"], c)
+        if seen is not None:
+            seen(i, ids)
+        jobs, rows, back = experts.deal(ids)
+        have, rest, out, at = [shelf.get(i, e) for e, _ in jobs], [], torch.empty(n * k, c.d, dtype=DT, device=self.dev), 0
+        rows, spans = rows.to(self.dev), []
+        for (e, r), m in zip(jobs, have):
+            spans.append((at, at + len(r)))
+            at += len(r)
+            if m:
+                g, u = m[0].multiply((y if n == 1 else y[rows[slice(*spans[-1])]]).to(self.exact)).chunk(2, -1)
+                out[slice(*spans[-1])] = m[1].multiply(F.silu(g) * u).to(DT)
+            else:
+                rest.append((e, r))
+        if rest:
+            z, got = pool.work(i, near, rest).to(self.dev), 0
+            for (a, b), m in zip(spans, have):
+                if not m:
+                    out[a:b] = z[got:got + b - a]
+                    got += b - a
+        return (out[back.to(self.dev)].view(n, k, -1).float() * v.to(self.dev)[..., None]).sum(1).to(self.exact)
+
+    def work(self, c, w, x, turn, kv, parts, mix=None):
+        """One layer for the words x, in as few jobs as possible. parts: see Slice.forward.
+        mix: works out its experts, if it has any."""
         total, (co, si), one = len(x), turn, (c.hd,)
         y = w["qkv"].multiply(F.rms_norm(x, (c.d,), w["n1"], c.eps)).view(total, c.h + 2 * c.kvh, c.hd)
         if "qn" in w:                         # Qwen3 normalises queries and keys
@@ -202,12 +233,13 @@ class Card:
                 y = F.scaled_dot_product_attention(q[None, :, b:f], k, v, enable_gqa=own)[0]
                 a.append(y.transpose(0, 1).reshape(f - b, c.h * c.hd))
         x = x + w["o"].multiply(a[0] if len(a) == 1 else torch.cat(a))
+        if mix:
+            return x + mix(F.rms_norm(x, (c.d,), w["n2"], c.eps))
         g, u = w["gu"].multiply(F.rms_norm(x, (c.d,), w["n2"], c.eps)).chunk(2, -1)
         return x + w["down"].multiply(F.silu(g) * u)
 
     def check(self):
         """Does it multiply correctly? The order inside a byte is found out here."""
-        from . import q4
         g = torch.Generator().manual_seed(1)
         x = torch.randn(9, 256, generator=g)
         p = torch.randint(0, 256, (16, 128), dtype=torch.uint8, generator=g)
@@ -223,7 +255,7 @@ class Card:
     def rate(self):
         """Weights a second for a few words at once, as worker.speed() for the processor."""
         if self._rate is None:
-            from . import q4, worker
+            from . import worker
             if self.pretend:
                 self._rate = 8 * worker.speed()
                 return self._rate
@@ -235,6 +267,53 @@ class Card:
     def about(self):
         """What the others may know."""
         return dict(name=self.name, ram=self.free(), rate=self.rate, shared=self.shared)
+
+
+class Shelf:
+    """Experts that are on the card as well. The computer keeps them in its own memory too: from there
+    it helps others, and they are still there when the card is not."""
+
+    def __init__(self, card, store, most):
+        self.card, self.store, self.most, self.have = card, store, most, {}      # (layer, expert): its matrices, oldest use first
+
+    def get(self, layer, e):
+        k = layer, e
+        if k in self.have:
+            self.have[k] = self.have.pop(k)
+        elif k in self.store.ram and self.most:
+            while len(self.have) >= self.most:
+                del self.have[next(iter(self.have))]
+            try:
+                self.have[k] = self._bring(torch.from_numpy(self.store.get(layer, e)))
+            except RuntimeError:              # something else took its memory
+                self.most = len(self.have)
+                self.card.tidy()
+        return self.have.get(k)
+
+    def _bring(self, box):
+        c, ms = self.store.cfg, []
+        off = q4.parts(c.d, c.eff)[0].tolist()
+        for (a, b), (r, n) in zip(zip(off[::2], off[1::2]), ((c.eff, c.d), (c.eff, c.d), (c.d, c.eff))):
+            ms.append(q4.Q4o(box[a:b].view(r, n // 2), box[b:b + r * n // q4.W * 4].view(torch.uint16).view(r, -1)))
+        return self.card.matrix(*ms[:2]), self.card.matrix(ms[2])
+
+    def drop(self, layers):
+        for k in [k for k in self.have if k[0] in layers]:
+            del self.have[k]
+
+
+def _strangers(path):
+    """Experts for a test when the real ones have not arrived yet: all the same, and made up."""
+    from .model import Config
+    c, g = Config(path), torch.Generator().manual_seed(5)
+    store = experts.Store(path, c, budget=1 << 60)
+    off, size = q4.parts(c.d, c.eff)
+    box = torch.randint(0, 256, (size,), dtype=torch.uint8, generator=g)
+    for b, n in zip(off[1::2].tolist(), (c.eff * c.d, c.eff * c.d, c.d * c.eff)):
+        s = (torch.rand(n // q4.W, generator=g) + 0.5) * 0.004
+        box[b:b + n // q4.W * 4] = torch.stack([s, -7.5 * s], -1).to(DT).flatten().view(torch.uint8)
+    store.ram = dict.fromkeys(((0, e) for e in range(c.experts)), box.numpy())
+    return experts.Local(store)
 
 
 def middle(f, n=7):
@@ -255,16 +334,17 @@ def _alike(m):
                for at, n in ((8, 2), (40, 16), (55, 16), (501, 5), (900, 16)) for i in range(n))
 
 
-def trial(path, words=4):
+def trial(path, words=4, mixed=False):
     """Work out a real layer on the card, for so many words at once. Returns (card, seconds for
     a layer, what one more word costs compared to the first), or (None, 0, 0) if the
-    processor is the better choice."""
+    processor is the better choice. mixed: its layers are made of experts."""
     from .model import Slice
     card, no = find(), (None, 0, 0)
     if not card:
         return no
     try:
-        a, b = Slice(path, 0, 1, 1024, torch.float32), Slice(path, 0, 1, 1024, torch.float32, card=card, fast=1)
+        pool = _strangers(path) if mixed else None
+        a, b = Slice(path, 0, 1, 1024, torch.float32, pool=pool), Slice(path, 0, 1, 1024, torch.float32, pool=pool, card=card, fast=1)
         x = torch.randn(8, a.cfg.d, generator=torch.Generator().manual_seed(2)).to(DT)
         y, z = (m.forward(x, 0).float() - x.float() for m in (a, b))
         if not (y - z).norm() < 0.1 * y.norm():

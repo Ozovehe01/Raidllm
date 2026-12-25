@@ -22,6 +22,10 @@ what = sys.argv[1]
 MODELS, BASE = os.path.join(os.environ["RAIDLLM_HOME"], "models"), tempfile.mkdtemp(prefix="raidllm-test-")
 MODEL, FIND, PORT = os.environ.get("MODEL", "smollm2-1.7b"), random.randrange(20000, 30000), random.randrange(30000, 40000)
 TINY = MODEL.startswith(("clone", "deepling", "smollm2-135m")); ENDS = ("done", "stopped") if TINY else ("done",)       # the stand-in talks until its memory is full, and knows little
+if MODEL == "smollm2-135m":                   # not on the menu, because it only guesses for a larger one
+    from raidllm import fetch
+    p = os.path.join(os.environ["RAIDLLM_HOME"], "catalog.json"); had = json.load(open(p)) if os.path.exists(p) else {}
+    if MODEL not in had: os.makedirs(os.path.dirname(p), exist_ok=True); json.dump(dict(had, **{MODEL: dict(fetch.CATALOG[MODEL], hidden=False)}), open(p, "w"))
 Q = "Describe a morning at a market in about 100 words."
 NET, NS = os.environ.get("NET") or what in ("split", "cut"), f"r{random.randrange(10**4)}"
 def sh(c): subprocess.run(c, shell=True, check=True)
