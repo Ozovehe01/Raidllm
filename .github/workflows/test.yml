@@ -12,8 +12,9 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15, macos-14]
+        os: [ubuntu-latest, ubuntu-24.04-arm, windows-latest, macos-15, macos-26]
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ startsWith(matrix.os, 'macos') }}      # GitHub often has none free
     timeout-minutes: 45
     defaults:
       run:

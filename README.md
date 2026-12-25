@@ -432,8 +432,11 @@ load, for example after a loss.
   correctly. Sharing it, and losing computers, was tested with a small model of the same build.
 - **Not tried on real laptops yet.** Tested with SmolLM2 1.7B, Qwen3 8B and Qwen3 30B with
   experts, as separate processes on one Linux machine, takeovers also with a separate virtual
-  network for each. Not on Windows, on a Mac or over real Wi-Fi. The only graphics card tried
+  network for each. Not over real Wi-Fi. The only graphics card tried
   is an NVIDIA L4. The other models are checked against their published files but were not run.
+- Windows, and Linux on an ARM processor, are tested on GitHub's computers: three programs on
+  one computer, with small models. The main one is killed in the middle of an answer, or
+  sleeps and wakes up, and the text goes on. It has not run on a Mac yet.
 - DeepSeek V4 Flash does not use graphics cards, and Qwen3 30B with experts only those from NVIDIA.
 - New computers can only be paired while the original main computer is there, because only it
   keeps the list of who is trusted. Those already paired can come and go at any time.
@@ -456,6 +459,9 @@ load, for example after a loss.
 - Text only: no pictures, no PDFs, no search on the web.
 
 ## Tests
+
+Every change runs these on GitHub's own computers, one each with Windows, Linux and Linux on ARM. The
+results are under [Actions](https://github.com/Ozovehe01/Raidllm/actions).
 
 ```bash
 python tests/netcheck.py
