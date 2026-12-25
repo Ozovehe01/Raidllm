@@ -107,7 +107,7 @@ class Session:
         self.epoch, self.gen, self.next, self.m, self.mid = -1, 0, None, None, 0
         self.gens, self.last = [0], False     # of each lane; do we hold the last layer
         self.targets, self.mirrors, self.peers, self.keys, self.pid = [], {}, {}, {}, None
-        self.busy, self.out, self.final, self.pool = 0.0, None, None, None
+        self.busy, self.out, self.final, self.pool, self.sight = 0.0, None, None, None, None
         os.makedirs(os.path.join(fetch.HOME, "tmp"), exist_ok=True)
         self.tmp = tempfile.mkdtemp(dir=os.path.join(fetch.HOME, "tmp"))
         self.lis = net.Listener(lambda i: self.keys.get(i), self.on_peer)
@@ -200,6 +200,7 @@ class Session:
         elif conn is self.head and t == "experts":
             if self.pool and msg["mid"] == self.mid:
                 self.pool.orders(msg)
+                self.inbox.put((dict(t="seer"), None))
         elif conn is self.head and t == "peers":
             self._peers({int(k): v for k, v in msg["peers"].items()})
         elif t == "welcome":
@@ -266,7 +267,7 @@ class Session:
             t["link"].close()
         if self.out:
             self.out.close()
-        self.targets, self.mirrors, self.m, self.epoch, self.out = [], {}, None, -1, None
+        self.targets, self.mirrors, self.m, self.epoch, self.out, self.sight = [], {}, None, -1, None, None
         if self.pool:
             self.pool.close()
             self.pool = None
@@ -414,6 +415,28 @@ class Session:
         if self.pool:
             self.pool.unwanted = lambda: self.head.closed or self.done.is_set() or unwanted()
         return self.m.forward(x, segs, layers)
+
+    def do_seer(self, msg, buf):
+        """The model's own layer for guesses: one of us has it, next to its other work."""
+        c = self.m.cfg
+        if self.pool.seer and not self.sight:
+            self.sight = Slice(self.path, c.L, c.L + 1, 8, torch.float32, pool=self.pool, lanes=max(8, self.lanes))
+        elif not self.pool.seer and self.sight:
+            self.sight.drop([c.L])
+            self.sight = None
+        if self.sight:
+            self.head.send(dict(t="seer", mid=self.mid))
+
+    def do_guess(self, msg, buf):
+        if not self.sight:
+            return
+        end = time.monotonic() + 1
+        self.pool.unwanted = lambda: self.head.closed or self.done.is_set() or time.monotonic() > end
+        try:
+            x = self.sight.forward(net.unpack(buf, (len(msg["segs"]), self.m.cfg.wide)), msg["segs"])
+        except experts.Unwanted:
+            return                            # an expert for it is missing, and it was only a guess
+        self.head.send(dict(t="guess", id=msg["id"], n=len(x)), x)
 
     def do_fwd(self, msg, buf):
         """Words of one or more conversations: segs is [[place, how many, generation,

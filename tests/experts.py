@@ -213,7 +213,7 @@ try:
     # A stands on the main device's disk, as its helper does; the others start with nothing
     sizes = dict(whole=(.8, .8, .8), sliced=(.6, .55, .45), relay=(.6, .55, .45), helper=(.8, .75, .045), short=(.4, .4, .25), grow=(1.2, 1.2))[what]
     if DEEP:                                  # the whole of it takes 0.25 GB
-        sizes = dict(whole=(.14, .14, .14), sliced=(.123, .1, .072), relay=(.123, .1, .072), helper=(.14, .13, .028), short=(.06, .06, .045),
+        sizes = dict(whole=(.14, .14, .14), sliced=(.123, .1, .072), relay=(.145, .11, .08), helper=(.14, .13, .028), short=(.06, .06, .045),
                      grow=(.2, .2))[what]
     for i, (n, gb) in enumerate(zip("ABC", sizes)):
         device(n, i + 1, gb, n != "A")
@@ -230,8 +230,18 @@ try:
     ref = h.generate(q, N, eos=-1, mode="plain")
     assert ref[:8] == first
     print("  answer:", repr(tok.decode(ref))[:110])
+    if DEEP:                                  # random weights guess badly, so the test plays a layer that knows more
+        until(lambda: h.drafter.on or not h.seer and what in ("sliced", "helper", "short"))        # no room for it there
+        print(f"  the layer that guesses is worked out by {h.seer.name if h.drafter.on else "nobody"}")
+        real_draft, dice, true = h.drafter.draft, random.Random(1), h.generate(q, 300, eos=-1, mode="plain")
+
+        def draft(asks, tick=None):
+            out = real_draft(asks, tick)
+            return [y if y is None or dice.random() > .8 or toks[:len(q)] != q or len(toks) - len(q) >= 300 else true[len(toks) - len(q)]
+                    for y, (_, toks, _) in zip(out, asks)]
+        h.drafter.draft = draft
     pipe = h.generate(q, N, eos=-1)
-    print(f"  {N / (h.lane.t_end - h.lane.t_start):.1f} words/s; the same with guessing: {pipe == ref}")
+    print(f"  {N / (h.lane.t_end - h.lane.t_start):.1f} words/s; the same with guessing: {pipe == ref} ({h.lane.stats['accepted']} of {h.lane.stats['guessed']} guesses right, frames {h.lane.stats['chunks']})")
     assert pipe == ref
     if what == "whole":
         victim = h.devs[1].name
@@ -261,6 +271,8 @@ try:
     for e in h.events:
         print("   ", json.dumps({k: round(v, 2) if isinstance(v, float) else v for k, v in e.items()}))
     assert out[:N] == ref
+    if DEEP:
+        print(f"  guesses {h.lane.stats}, chances {[round(x, 2) for x in h.sure]}, seer {h.seer and h.seer.name}, {h.drafter.sec * 1000:.0f} ms each")
     if what == "helper":
         assert not h.events and max(gaps) < 1
     if what == "grow":

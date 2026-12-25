@@ -532,7 +532,8 @@
    "experts": 256,
    "pick": 6,
    "eff": 2048,
-   "dense": 168100000
+   "dense": 168100000,
+   "ahead": 1
   },
   "files": [
    [
@@ -774,6 +775,11 @@
     "tokenizer.json",
     6367146,
     "8f9f37ca37fdc4f5fd36d5cf4d3b0e8392edb4e894fd10cc0d70b4957c8633cf"
+   ],
+   [
+    "model-00046-of-00046.safetensors",
+    3593956092,
+    "f58f722893a6148216a2155cee4a57fe691cea4d3b323135c433a936b932055d"
    ]
   ],
   "note": "the largest: for a class or club, 160 GB"

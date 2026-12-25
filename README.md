@@ -223,13 +223,21 @@ the words of several people travel together.
 
 Guessing can also cost time. raidllm works out from the times it measures how many guesses pay, and
 whether to send them ahead or along with the next word; if none pay, it does not guess.
-`tests/pace.py` imitates that. Two things make a guess cheap:
+`tests/pace.py` imitates that. Three things make a guess cheap:
 
 - **The small model is calculated in one go** instead of in some 200 steps. On four cores a guess
   takes 7 ms that way, and 26 ms step by step.
 - **Copied text needs no small model.** When you have a letter corrected or a program changed, much of
   the answer stands above already. If the last eight words (tokens) appeared before, raidllm guesses
   that it goes on the same way. With fewer words in common the small model guesses better.
+- **DeepSeek V4 brings its own layer for guessing**, so it needs no small model. That layer gets
+  what the model thought at the last word and says what comes after the next one. Its own thoughts lead to a
+  second guess and a third, each less often right: 73, 51 and 29 times in 100, measured with the
+  published weights. A guess takes 40 ms where a word takes 850. For one conversation that means about
+  1.3 times the speed on one computer, 1.5 times on 4 and 1.9 times on 24. These three come from
+  `tests/pace.py`, which imitates the computers; no such group has been measured. The layer is
+  shared out like all the others. If the group has no memory to spare for it, it is left out and
+  only copied text is guessed.
 
 Every device measures what one more word costs it. The small model reads only as much of a long text
 as pays, in short pieces. A card calculates the attention for several words in one job, if a test on
@@ -333,7 +341,7 @@ take over from any other, the main one too.
 | Qwen3 14B | 11.0 GB | 29.5 GB |
 | Qwen3 32B | 22.2 GB | 65.5 GB |
 | Qwen3 30B with experts | about 12 GB with three computers, less with more; all 17.5 GB on the main one | 17.2 GB |
-| DeepSeek V4 Flash | about 14 GB with 24 computers; all 157 GB on the main one | 156 GB |
+| DeepSeek V4 Flash | about 14 GB with 24 computers; all 161 GB on the main one | 160 GB |
 
 The download is compressed piece by piece and each piece is then deleted, so it
 never needs that much disk at once. It can be interrupted and continues later.
@@ -421,8 +429,6 @@ load, for example after a loss.
   network for each. Not on Windows, on a Mac or over real Wi-Fi. The only graphics card tried
   is an NVIDIA L4. The other models are checked against their published files but were not run.
 - Models made of experts do not use graphics cards.
-- DeepSeek V4 Flash answers without guessing ahead, except where it repeats something from the
-  conversation. The part DeepSeek published for guessing is not used yet.
 - New computers can only be paired while the original main computer is there, because only it
   keeps the list of who is trusted. Those already paired can come and go at any time.
 - A computer can only take over if leading fits in its memory: 1.5 to 1.8 GB

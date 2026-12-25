@@ -21,7 +21,7 @@ from pc import Pc, crashed, step
 what = sys.argv[1]
 MODELS, BASE = os.path.join(os.environ["RAIDLLM_HOME"], "models"), tempfile.mkdtemp(prefix="raidllm-test-")
 MODEL, FIND, PORT = os.environ.get("MODEL", "smollm2-1.7b"), random.randrange(20000, 30000), random.randrange(30000, 40000)
-TINY = MODEL.startswith(("clone", "deepling")); ENDS = ("done", "stopped") if TINY else ("done",)       # the stand-in talks until its memory is full, and knows little
+TINY = MODEL.startswith(("clone", "deepling", "smollm2-135m")); ENDS = ("done", "stopped") if TINY else ("done",)       # the stand-in talks until its memory is full, and knows little
 Q = "Describe a morning at a market in about 100 words."
 NET, NS = os.environ.get("NET") or what in ("split", "cut"), f"r{random.randrange(10**4)}"
 def sh(c): subprocess.run(c, shell=True, check=True)
@@ -74,25 +74,25 @@ try:
         kid = int(subprocess.run(["pgrep", "-g", str(desk.p.pid), "-f", "raidllm helper"], capture_output=True, text=True).stdout.split()[0]); os.kill(kid, signal.SIGKILL)
         main.see("Desk disappeared", 20); step("half of Desk is gone, main went on"); main.see("Desk is now helping", 60); step("started again and helping"); assert "Traceback" not in desk.text; new, rest = main, []
     elif what == "short":
-        main.sig(signal.SIGKILL); new, rest = leader(desk, lap, sign="Not enough memory left"); step(f"{new.name} leads and waits for memory"); time.sleep(3); assert "Ready after" not in new.text
+        main.kill(); new, rest = leader(desk, lap, sign="Not enough memory left"); step(f"{new.name} leads and waits for memory"); time.sleep(3); assert "Ready after" not in new.text
         main.on(); main.see("has been looking after your session", 30); step("main device is back")
     elif what == "early":
-        main.sig(signal.SIGKILL); new, rest = leader(desk, lap, sign="only on a computer that left"); step(f"{new.name} leads and says what is missing"); time.sleep(3)
+        main.kill(); new, rest = leader(desk, lap, sign="only on a computer that left"); step(f"{new.name} leads and says what is missing"); time.sleep(3)
         main.on(); new.see("experts are here again", 60); step("main device is back with the missing experts")
     elif what == "here": lap.type("/here"); new, rest = leader(lap)[0], [desk]
     elif what == "quit": main.type("/quit"); new, rest = leader(desk, lap); main.see("leads from now on"); main.p.wait(20); assert main.p.returncode == 0; step("the main device is gone, politely")
-    elif what == "sleep": main.sig(signal.SIGSTOP); new, rest = leader(desk, lap)
-    else: main.sig(signal.SIGKILL); new, rest = leader(desk, lap)
+    elif what == "sleep": main.sleep(); new, rest = leader(desk, lap)
+    else: main.kill(); new, rest = leader(desk, lap)
     if what not in ("split", "crash"): step(f"{new.name} is main, {time.monotonic() - t:.1f}s after the event: " + new.see(r"Ready after[^\n]*").group())
     if what == "card": assert int(re.search(r"(\d+) of \d+ tokens of memory kept", new.text)[1]) > 40, "the copies were not used"
     if what == "chain":
-        assert new is lap; said = desk.words(nid, len(desk.live[nid].split()) + 25); step(f"longest silence so far {desk.gap(nid):.1f}s"); t = time.monotonic(); new.sig(signal.SIGKILL); new, rest = leader(rest[0])
+        assert new is lap; said = desk.words(nid, len(desk.live[nid].split()) + 25); step(f"longest silence so far {desk.gap(nid):.1f}s"); t = time.monotonic(); new.kill(); new, rest = leader(rest[0])
         step(f"{new.name} is main, {time.monotonic() - t:.1f}s after the second loss: " + new.see(r"Ready after[^\n]*").group())
     if what == "small": assert new is lap and "can now take over" not in desk.text; step("only the device with enough memory was chosen")
     if what == "cut":
         time.sleep(3); cable(main, True); main.see("lead has moved to", 30); step("network back: old main saw it was outnumbered and joined the others"); main.see("can now take over", 60)
     if what == "sleep":
-        main.sig(signal.SIGCONT); main.see("lead has moved to", 30); step("old main woke up and stepped aside by itself"); main.see("can now take over", 60)
+        main.wake(); main.see("lead has moved to", 30); step("old main woke up and stepped aside by itself"); main.see("can now take over", 60)
     n = desk.done(cid, nid, *ENDS, t=int(os.environ.get("PATIENCE", 170))); assert n["text"].startswith(said) and n["text"] == desk.live[nid], "the text so far was lost"; step(f"answer finished on the same page, longest silence {desk.gap(nid):.1f}s: ...{n['text'][-70:]!r}"); step(f"marks: {[(m['kind'], m['who'], m['off']) for m in n.get('marks', [])]}")
     a = len(new.text); new.type("/devices"); new.see("you> ", after=a); step("devices:" + " |".join(l for l in new.text[a:].splitlines() if l.startswith("  ")))
     if what == "main":

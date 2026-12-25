@@ -78,6 +78,7 @@ class Config:
         self.h, self.kvh = c["num_attention_heads"], c.get("num_key_value_heads", c["num_attention_heads"])
         self.hd = c.get("head_dim") or self.d // self.h
         self.eps, self.theta = c["rms_norm_eps"], c.get("rope_theta", 10000.0)
+        self.ahead = 0                        # layers after the last one that only guess
         self.experts, self.pick = c.get("num_experts") or 0, c.get("num_experts_per_tok", 0)
         self.eff, self.norm_pick = c.get("moe_intermediate_size", 0), c.get("norm_topk_prob", False)
 
@@ -321,6 +322,12 @@ def ends(path, card=None):
     return Ends(path, card=card)
 
 
+def ahead(ends, path, ask):
+    """Whoever guesses if the model brought a layer for that. ask: works that layer out."""
+    from . import deepseek
+    return deepseek.Ahead(ends, path, ask)
+
+
 class Ends:
     """Embedding, final norm and output layer. Only the main device has these."""
 
@@ -368,10 +375,43 @@ def choose(logits, taste, pos):
     return int(ids[(v - (-dice.clamp(1e-12).log()).log()).argmax()])
 
 
-class Drafter:
+class Guesser:
+    """What the leader tells whoever guesses. reads: it reads the text itself, a piece at a time.
+    deep: the further ahead, the less often it is right, so it starts from what the model thought."""
+    reads = deep = False
+    on, SURE = True, []
+
+    def behind(self, i, toks):
+        return 0
+
+    def learn(self, i, place, row):
+        pass
+
+    def cut(self, i):
+        pass
+
+    def forget(self, i):
+        pass
+
+    def depth(self, i):
+        return 0
+
+    @staticmethod
+    def echo(toks, n=8):
+        """What followed when the last n words stood in this text before, or None. Whoever copies,
+        to correct a letter or change a program, goes on like that nearly always, and finding it
+        takes no time. After fewer words in common the small model guesses better (measured)."""
+        key = toks[-n:]
+        for j in range(len(toks) - 1, n - 1, -1):
+            if toks[j - 1] == key[-1] and toks[j - n:j] == key:
+                return toks[j]
+
+
+class Drafter(Guesser):
     """Small whole model that guesses the next words, for several conversations at once.
     They share its memory: each has a window of it, and when one is full it goes on
     with the second half of the text. For a guess that is enough."""
+    reads = True
 
     def __init__(self, path, ctx=2048, card=None):
         self.ends = Ends(path, card=card)
@@ -406,16 +446,6 @@ class Drafter:
         """How many words of this conversation it has not read yet."""
         o, fed = self.fed[i] if i < self.n else (0, [])
         return len(toks) - o - len(fed) if fed == toks[o:o + len(fed)] else len(toks)
-
-    @staticmethod
-    def echo(toks, n=8):
-        """What followed when the last n words stood in this text before, or None. Whoever copies,
-        to correct a letter or change a program, goes on like that nearly always, and finding it
-        takes no time. After fewer words in common the small model guesses better (measured)."""
-        key = toks[-n:]
-        for j in range(len(toks) - 1, n - 1, -1):
-            if toks[j - 1] == key[-1] and toks[j - n:j] == key:
-                return toks[j]
 
     def takes(self, n):
         """Seconds to guess a word for each of n conversations."""
@@ -476,17 +506,14 @@ class Drafter:
         return [out[i] for i, _, _ in asks]
 
 
-class Copier:
+class Copier(Guesser):
     """For models without a small relative that knows the same words: its only guesses are
-    those that Drafter.echo finds in the conversation. They cost nothing."""
+    those that echo finds in the conversation. They cost nothing."""
     sec = per = 0.0
-    most, echo = None, staticmethod(Drafter.echo)
+    most = None
 
     def takes(self, n):
         return 0.0
-
-    def behind(self, i, toks):
-        return 0
 
     def draft(self, asks, tick=None):
         return [self.echo(toks) for _, toks, _ in asks]

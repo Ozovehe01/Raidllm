@@ -9,7 +9,7 @@ import torch
 import torch.nn.functional as F
 import deepling
 from raidllm import deepseek, fetch, talk
-from raidllm.model import Slice, ends
+from raidllm.model import Slice, ahead, ends
 
 T00, C, HALF = time.monotonic(), deepling.CONFIG, torch.bfloat16
 SIZES = torch.tensor([0, .5, 1, 1.5, 2, 3, 4, 6])
@@ -134,7 +134,7 @@ def main():
     torch.set_num_threads(min(4, os.cpu_count()))
     deepling.make()
     path, L, N, cut = fetch.folder(deepling.NAME), len(deepling.RATIOS), 300, deepseek.DIGITS
-    ts = {k: v for t in deepling.pieces() for k, v in t.items()}
+    ts = {k.replace("mtp.0.", f"layers.{L}."): v for t in deepling.pieces() for k, v in t.items()}
     words = torch.randint(0, deepling.VOCAB, (N,), generator=torch.Generator().manual_seed(5))
     s, e, chosen = Slice(path, 0, L, 512, torch.float32, lanes=3), ends(path), {}
     s.seen = lambda layer, ids: chosen.setdefault(layer, []).append(ids)
@@ -177,8 +177,48 @@ def main():
         s.kv[i][:, :, 1024:1154] = keep[i]
     print("  with its memory moved to another place: identical", torch.equal(s.forward(x[130:], 1024 + 130), one[130:]))
     assert torch.equal(s.forward(x[130:], 1024 + 130), one[130:])
+    guesses(path, L, ts, e, one, words.tolist())
     marks()
     print(f"PASSED in {time.monotonic() - T00:.0f}s")
+
+
+def guesses(path, L, ts, e, thoughts, words):
+    """The layer that only guesses: three guesses in a row for two conversations, beside each other."""
+    s = Slice(path, L, L + 1, 8, torch.float32, lanes=3)
+    g = ahead(e, path, lambda x, segs: s.forward(x, segs))
+    g.on, asks, g3 = True, [(0, words[:21], None), (2, words[:31], None)], {}
+    for i, toks, _ in asks:
+        g.learn(i, len(toks) - 2, thoughts[len(toks) - 2])
+    for k in range(3):
+        out = g.draft(asks)
+        assert [g.depth(i) for i, *_ in asks] == [k + 1] * 2
+        asks = [(i, toks + [y], t) for (i, toks, t), y in zip(asks, out)]
+    get = lambda n: ts[f"layers.{L}.{n}"].float()
+
+    def whole(n):
+        return get(n + ".weight") * (2.0 ** (ts[f"layers.{L}.{n}.scale"].view(torch.uint8).float() - 127)).repeat_interleave(128, 0).repeat_interleave(128, 1)
+    for i, toks, _ in asks:
+        first, xs = len(toks) - 5, []
+        for k in range(3):
+            h = g.states[i][first + k][1][:-deepseek.DIGITS].float().view(4, -1)
+            xs.append(norm(h, get("hnorm.weight")) @ whole("h_proj").T + norm(ts["embed.weight"][toks[first + k + 1]].float(), get("enorm.weight")) @ whole("e_proj").T)
+        want, _ = plain(ts, L, torch.stack(xs).to(HALF).float(), None)
+        got = torch.stack([g.states[i][first + k + 1][1] for k in range(3)])[:, :-deepseek.DIGITS].float().view(3, 4, -1)
+        off = ((got - want).flatten(1).norm(dim=1) / want.flatten(1).norm(dim=1)).tolist()
+        print("  thoughts that lead to three guesses in a row: " + ", ".join(f"{o:.2%}" for o in off) + " apart")
+        assert max(off) < 0.05
+        y = want.flatten(1)
+        z = (y @ get("hc_head_fn").T * (y.pow(2).mean(-1, keepdim=True) + 1e-6).rsqrt() * get("hc_head_scale") + get("hc_head_base")).sigmoid() + 1e-6
+        want = norm(torch.einsum("nk,nkd->nd", z, want), get("norm.weight")) @ ts["head.weight"].float().T
+        place = [int((w > w[t]).sum()) for w, t in zip(want, toks[-3:])]
+        print("    the words it names are number", *(p + 1 for p in place), "of", want.shape[1], "for plain arithmetic")
+        assert max(place) < 50                # nearly even ones change places: the last table is compressed here
+        asked, g.states[i] = toks[:-1], {first: g.states[i][first]}        # it can start again from the last sure thought
+        g3[i] = g.draft([(i, asked, None)])[0] == toks[-1], g.depth(i) == 3
+        g.cut(i)
+        assert list(g.states[i]) == [first] and g.draft([(i, toks + toks * 2, None)]) != [None] and g.draft([(i, toks + words[50:60], None)]) == [None]
+    assert all(a and b for a, b in g3.values()), g3
+    print("  guessing again from the last sure thought: identical")
 
 
 def marks():

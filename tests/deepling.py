@@ -14,7 +14,7 @@ CONFIG = dict(model_type="deepseek_v4", hidden_size=D, num_hidden_layers=len(RAT
               head_dim=HEAD, qk_rope_head_dim=64, rms_norm_eps=1e-6, moe_intermediate_size=FF, n_routed_experts=E, n_shared_experts=1,
               num_experts_per_tok=PICK, num_hash_layers=3, o_groups=G, o_lora_rank=OR, q_lora_rank=RANK, sliding_window=128,
               index_n_heads=SH, index_head_dim=SHD, index_topk=24, hc_mult=4, hc_sinkhorn_iters=20, hc_eps=1e-6, routed_scaling_factor=1.5,
-              swiglu_limit=10.0, rope_theta=10000, compress_rope_theta=160000, compress_ratios=RATIOS, vocab_size=VOCAB,
+              num_nextn_predict_layers=1, swiglu_limit=10.0, rope_theta=10000, compress_rope_theta=160000, compress_ratios=RATIOS + [0], vocab_size=VOCAB,
               rope_scaling=dict(beta_fast=32, beta_slow=1, factor=16, original_max_position_embeddings=65536, type="yarn"))
 
 
@@ -38,8 +38,8 @@ def pieces():
         return {name + ".weight": torch.randint(0, 256, (r, c // 2), generator=g).to(torch.uint8).view(torch.int8),
                 name + ".scale": power(-1 - round(torch.log2(torch.tensor(float(c))).item() / 2), r, c // 32)}
     out = [{"embed.weight": half(VOCAB, D, by=1)}]
-    for i, ratio in enumerate(RATIOS):
-        t, p = {}, f"layers.{i}."
+    for i, ratio in enumerate(RATIOS + [0]):  # the last one only guesses
+        t, p = {}, f"layers.{i}." if i < len(RATIOS) else "mtp.0."
         for n in ("attn", "ffn"):
             t.update({p + f"hc_{n}_fn": some(24, 4 * D, by=0.05), p + f"hc_{n}_scale": some(3).abs(), p + f"hc_{n}_base": some(24)})
             t[p + n + "_norm.weight"] = (1 + 0.2 * some(D)).to(torch.bfloat16)
@@ -64,10 +64,13 @@ def pieces():
         else:
             t[p + "ffn.gate.bias"] = some(E, by=0.1)
         out.append(t)
+    guess = out.pop()
     out.append({"norm.weight": torch.ones(D).to(torch.bfloat16), "head.weight": half(VOCAB, D, by=0.2), "hc_head_fn": some(4, 4 * D, by=0.05),
                 "hc_head_scale": some(1).abs(), "hc_head_base": some(4)})
-    out.append({"mtp.0.norm.weight": torch.ones(D).to(torch.bfloat16)})          # part of the real one, and not used here
-    return out
+    guess.update({f"mtp.0.{n}.weight": (1 + 0.2 * some(D)).to(torch.bfloat16) for n in ("enorm", "hnorm", "norm")})
+    guess.update({**eighth("mtp.0.e_proj", D, D), **eighth("mtp.0.h_proj", D, D), "mtp.0.hc_head_fn": some(4, 4 * D, by=0.05),
+                  "mtp.0.hc_head_scale": some(1).abs(), "mtp.0.hc_head_base": some(4)})
+    return out + [guess]
 
 
 def publish(to):
@@ -97,7 +100,7 @@ def make():
     files.append(("tokenizer.json", os.path.getsize(words), fetch.sha(words)))
     c = fetch.CATALOG[SOURCE]
     entry = dict(title="Deepling", repo="", end=c["end"], prefix="", q4=True, form="deepseek", guesser=None, files=files, note="for tests",
-                 shape=dict(d=D, L=len(RATIOS), ff=FF, h=H, kvh=1, hd=(D + 2 * HEAD + SHD) // 2, vocab=VOCAB, experts=E, pick=PICK, eff=FF, dense=2.4e6))
+                 shape=dict(d=D, L=len(RATIOS), ahead=1, ff=FF, h=H, kvh=1, hd=(D + 2 * HEAD + SHD) // 2, vocab=VOCAB, experts=E, pick=PICK, eff=FF, dense=2.4e6))
     fetch.CATALOG[NAME], real = entry, fetch._download
     fetch._download = lambda repo, f, size, digest, to, label: shutil.copy(os.path.join(tmp, f), to)
     try:

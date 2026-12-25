@@ -1,8 +1,14 @@
 """A computer for the tests: a real 'raidllm' program with its own home, and what a browser on it would do."""
-import http.client, json, os, re, secrets, signal, subprocess, sys, threading, time
+import http.client, json, os, re, secrets, shutil, subprocess, sys, threading, time
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, ROOT)
 T0, new = time.monotonic(), lambda: secrets.token_hex(8)
 def step(x): print(f"{time.monotonic() - T0:5.1f}s {x}", flush=True)
+
+
+def link(real, to):
+    """The same folder or file under another name. Windows allows that only to some people."""
+    try: os.symlink(real, to)
+    except OSError: (shutil.copytree if os.path.isdir(real) else shutil.copy)(real, to)
 
 
 class Pc:
@@ -10,17 +16,26 @@ class Pc:
     def __init__(s, name, args, core, base, ns=None, models=None, **env):
         s.name, s.args, s.core, s.home, s.text, s.p, s.ns, s.env, s.log = name, args, core, os.path.join(base, name), "", None, ns, env, []
         os.makedirs(s.home)
-        if models: os.symlink(models, s.home + "/models")
-        if os.path.exists(c := os.path.join(os.environ["RAIDLLM_HOME"], "catalog.json")): os.symlink(c, s.home + "/catalog.json")
+        if models: link(models, s.home + "/models")
+        if os.path.exists(c := os.path.join(os.environ["RAIDLLM_HOME"], "catalog.json")): link(c, s.home + "/catalog.json")
     def on(s):
-        s.p = subprocess.Popen((["ip", "netns", "exec", s.ns] if s.ns else []) + [sys.executable, "-u", "-m", "raidllm"] + s.args + ["--no-browser"], cwd=ROOT, start_new_session=True, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-            preexec_fn=lambda: os.sched_setaffinity(0, s.core), env=dict(dict(os.environ, RAIDLLM_RAM_GB=os.environ.get("RAM", "3")), RAIDLLM_HOME=s.home, NUMBA_NUM_THREADS="1", OMP_NUM_THREADS="1", **s.env))     # they share the memory of one machine
+        s.p = subprocess.Popen((["ip", "netns", "exec", s.ns] if s.ns else []) + [sys.executable, "-u", "-m", "raidllm"] + s.args + ["--no-browser"], cwd=ROOT, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            **(dict(preexec_fn=lambda: os.sched_setaffinity(0, s.core), start_new_session=True) if hasattr(os, "sched_setaffinity") else {}), env=dict(dict(os.environ, RAIDLLM_RAM_GB=os.environ.get("RAM", "3")), RAIDLLM_HOME=s.home, NUMBA_NUM_THREADS="1", OMP_NUM_THREADS="1", **s.env))     # they share the memory of one machine
         s.text, s.log = "", []; threading.Thread(target=s._read, args=(s.p,), daemon=True).start(); return s
     def _read(s, p):
         while b := os.read(p.stdout.fileno(), 4096): s.text += b.decode(errors="replace"); s.log.append((round(time.monotonic() - T0, 1), b.decode(errors="replace")))
     def type(s, line): s.p.stdin.write((line + "\n").encode()); s.p.stdin.flush()
-    def sig(s, n): os.killpg(s.p.pid, n)
-    def kill(s): s.sig(signal.SIGKILL)
+    def all(s, do):
+        """To this program and those it started, on every system."""
+        import psutil
+        try: me = psutil.Process(s.p.pid); us = [me] + me.children(recursive=True)
+        except psutil.NoSuchProcess: return
+        for p in us:
+            try: getattr(p, do)()
+            except psutil.NoSuchProcess: pass
+    def kill(s): s.all("kill")
+    def sleep(s): s.all("suspend")
+    def wake(s): s.all("resume")
     def see(s, pat, t=60, after=0):
         end = time.monotonic() + t
         while not (m := re.search(pat, s.text[after:], re.S)):
@@ -64,11 +79,13 @@ class Pc:
     def until(s, f, t=60, why="nothing happened"):
         end = time.monotonic() + t
         while not (x := f()):
-            if time.monotonic() > end: raise SystemExit(f"{s.name}: {why}")
+            if time.monotonic() > end: raise SystemExit(f"{s.name}: {why() if callable(why) else why}")
             time.sleep(.03)
         return x
     def words(s, nid, n, t=60): s.until(lambda: len(s.live.get(nid, "").split()) > n, t, "no words came"); return s.live[nid]
-    def done(s, cid, nid, *states, t=90): return s.until(lambda: (n := s.node(cid, nid)) and n["state"] in (states or ("done", "stopped", "failed")) and n, t, "the answer never ended")
+    def done(s, cid, nid, *states, t=90): return s.until(lambda: (n := s.node(cid, nid)) and n["state"] in (states or ("done", "stopped", "failed")) and n, t, lambda: f"the answer never ended, {len(s.when.get(nid, ()))} pieces came, {s.speed(nid)}")
+    def speed(s, nid):
+        w = s.when.get(nid, [0]); return f"{sum(x > w[-1] - 10 for x in w) / 10:.1f} pieces a second in the last ten seconds"
     def gap(s, nid):
         """The longest silence within an answer."""
         w = s.when[nid]; return max((b - a for a, b in zip(w, w[1:])), default=0)
@@ -78,7 +95,7 @@ class Pc:
         for d, _, fs in os.walk(s.home):
             for f in fs:
                 p = os.path.join(d, f)
-                if "/models" not in p and x.encode() in open(p, "rb").read(): out.append(p)
+                if "/models" not in p.replace(os.sep, "/") and x.encode() in open(p, "rb").read(): out.append(p)
         return out
 
 

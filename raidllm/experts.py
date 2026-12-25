@@ -169,6 +169,7 @@ class Shared:
     def __init__(self, store, me, route, tell, files, lost=lambda p: False):
         self.store, self.me, self.route, self.tell, self.files, self.lost = store, me, route, tell, files, lost
         self.ram, self.disk = {}, {}          # stripe: ids of the others that have it there
+        self.seer = False
         self.asks, self.pulls = queue.Queue(), queue.Queue()
         self.open, self.ids, self.news = {}, itertools.count(1), threading.Condition()
         self.pace, self.trip, self.bad = 1e-3, {}, {}      # seconds per expert and word; per question
@@ -356,13 +357,14 @@ class Shared:
         key = lambda x: tuple(map(int, x.split("-")))
         self.ram = {key(k): [p for p in v if p != self.me] for k, v in msg["ram"].items()}
         self.disk = {key(k): [p for p in v if p != self.me] for k, v in msg["disk"].items()}
+        self.seer = msg.get("seer") == self.me                 # do we work out the layer that guesses
         self.hold, self.keep = [tuple(k) for k in msg["hold"]], [tuple(k) for k in msg["keep"]]
         self.store.pinned = set(self.hold)
         self.order.set()
 
     def inventory(self):
         c = self.store.cfg
-        every = [(l, s) for l in range(c.L) for s in range(stripes(c.experts))]
+        every = [(l, s) for l in range(c.L + c.ahead) for s in range(stripes(c.experts))]
         return dict(ram=[k for k in every if self.store.has(*k)], disk=[k for k in every if self.store.on_disk(*k)])
 
     def _tidy(self):

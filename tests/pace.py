@@ -1,6 +1,6 @@
 """How fast words come, with imitated devices on an imitated clock: the scheduling is the
 real one, only the calculating is replaced by its duration. Takes seconds, needs no model.
-usage: python tests/pace.py"""
+usage: python tests/pace.py [own]"""
 import heapq, multiprocessing, os, queue, random, sys, warnings
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 import torch
@@ -8,6 +8,8 @@ warnings.filterwarnings("ignore", message="The given buffer")
 torch.set_num_threads(1)
 from raidllm import head, net
 from raidllm.head import Head, Lane
+from raidllm.model import Guesser
+from raidllm.deepseek import Ahead
 
 V = 251                                       # words are numbers below this, and each has one that follows it
 
@@ -48,6 +50,10 @@ class Dev:
     def got(s, msg, x):
         if msg["t"] == "cancel": s.gens.update({i: msg["gen"] for i in msg["lanes"]})
         elif msg["t"] == "fwd": s.jobs.append((msg, x)); s.start()
+    def busy(s, t):
+        """Work out a guess, after what it is at, while the leader waits."""
+        while s.works: s.w.clock.till(s.w.clock.events[0][0])
+        s.works = True; s.w.clock.sleep(t); s.works = False; s.start()
     def start(s):
         while s.jobs and not s.works:
             msg, x = s.jobs.pop(0)
@@ -65,8 +71,25 @@ class Dev:
         s.start()
 
 
-class World:
-    """devs: (layers, ms, card, more). guess: ms for a guess. right: how often one is right."""
+class Deep(Ahead):
+    """Guesses that start from the result before, and are right less and less often the further ahead."""
+
+    def __init__(s, w, sure): s.on, s.w, s.sec, s.states, s.how, s.sure = True, w, w.sec, {}, {}, sure
+    def echo(s, toks): return None
+    def draft(s, asks, tick=None):
+        out, ways = [], [s._way(i, len(t)) for i, t, _ in asks]
+        n = max(len(w or ()) for w in ways)
+        if n: s.w.h.seer.busy(s.takes(len(asks)) * n)
+        for (i, t, _), way in zip(asks, ways):
+            for p in way or (): s.states[i][p + 1] = s.states[i][p][0] + 1, None
+            d = s.how[i] = s.states[i][len(t) - 1][0] if way else 0
+            out.append((follows(t[-1]) if s.w.dice.random() < s.sure[min(d, len(s.sure)) - 1] else 250 - follows(t[-1])) if way else None)
+        return out
+
+
+class World(Guesser):
+    """devs: (layers, ms, card, more). guess: ms for a guess. right: how often one is right, or [the 1st, the 2nd... in a row]."""
+    reads = True
 
     def __init__(s, devs, lat=3, guess=4, right=.6, last=.5, lanes=1, seed=1, copies=False):
         s.copies = copies; s.clock, s.lat, s.right, s.dice, s.last = Clock(), lat / 1000, right, random.Random(seed), last / 1000
@@ -76,10 +99,11 @@ class World:
         h.lanes = [Lane(i, h.ctx) for i in range(lanes)]; h.lane = h.lanes[0]; h.inq = Inbox(s.clock)
         h._join_step = h._replicate = h._check = h.tick = lambda *a: None
         h.ends = s; h.drafter = s; s.cfg = s; s.d = s.wide = 1; s.sec = guess / 1000; s.per = .4 * s.sec
-        h._fresh()
+        h._fresh(); h.seer = h.devs[0]
+        if isinstance(right, list): h.drafter, h.sure = Deep(s, right), [1.0] + Ahead.SURE
     def embed(s, toks): return torch.tensor(toks, dtype=torch.float32).view(-1, 1)
     def logits(s, x):
-        s.clock.sleep(s.last); y = torch.zeros(len(x), V); y[range(len(x)), [follows(int(a)) for a in x[:, 0]]] = 1; return y
+        s.clock.sleep(s.last * (1 + .2 * (len(x) - 1))); y = torch.zeros(len(x), V); y[range(len(x)), [follows(int(a)) for a in x[:, 0]]] = 1; return y
     def behind(s, i, toks): return 1
     def echo(s, toks): return follows(toks[-1]) if s.copies else None
     def takes(s, n): return s.sec * (1 + .3 * (n - 1))
@@ -108,7 +132,18 @@ def mean(a):
     return sum(World(devs, lat, guess, right, lanes=8, seed=i).pace(chats, 250, mode=mode) for i in range(3)) / 3
 
 
+def own():
+    """DeepSeek's own guesses: 43 layers, 18 ms each here (measured), and a guess takes one more of them."""
+    sure, big = Ahead.SURE, [("one computer", [CPU(43, 18, .3)], .05), ("4 computers", [CPU(11, 18, .3)] * 4, 3), ("24 computers", [CPU(2, 18, .3)] * 19 + [CPU(1, 18, .3)] * 5, 3)]
+    for t, devs, lat in big:
+        for chats in (1, 4):
+            a, b, c = (sum(World(devs, lat, 40, r, last=53, lanes=8, seed=i).pace(chats, 150, mode=m) for i in range(3)) / 3 for r, m in ((sure, "plain"), (sure, "pipe"), ([.2, .1, .1, .1], "pipe")))
+            print(f"its own layer, {t:13} {chats} chat{'s' * (chats > 1):1}: {a:.2f} | {b:.2f} ({b / a:.2f} times), if it is mostly wrong {c:.2f}"); assert b > (1.2 if chats == 1 else .97) * a and c > .85 * a, "its own guesses should pay"
+
+
 if __name__ == "__main__":
+    if sys.argv[1:] == ["own"]:
+        sys.exit(own())
     print("words a second: word by word, and with guesses of which so many are right")
     rows = [(title, devs, lat, guess, chats) for title, devs, lat in CASES for guess in (3, 8) for chats in (1, 2, 8)]
     with multiprocessing.get_context("spawn").Pool(min(8, os.cpu_count())) as pool:
@@ -123,3 +158,4 @@ if __name__ == "__main__":
         print(f"copying, {t:23} {a:4.0f} | {b:.0f}"); assert b > 2 * a, "copying should be fast"
     one, card = (speeds[t, 3, 1][3] / speeds[t, 3, 1][0] for t in ("one processor", "a card in the leader"))
     print(f"with 60% right, one processor alone gains {one - 1:.0%} and a card {card - 1:.0%}"); assert one > 1.25 and card > 1.15
+    own()

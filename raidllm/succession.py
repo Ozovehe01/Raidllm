@@ -290,7 +290,7 @@ class Standby:
                 os.makedirs(fetch.folder(model), exist_ok=True)
                 for f, (size, digest) in files.items():
                     p = os.path.join(fetch.folder(model), f)
-                    mine = model != msg["model"] or f in fetch.EXTRA       # layers: the helper fetches them
+                    mine = model != msg["model"] or f in fetch.LEADS       # layers: the helper fetches them
                     if mine and not (os.path.exists(p) and os.path.getsize(p) == size):
                         self.job["todo"].append((model, f, size, digest))
             self._ask(conn)
@@ -342,7 +342,7 @@ class Standby:
             fetch.save_manifest(m, fs)
         for m, fs in sets:
             for f in fs:
-                if m == j["guesser"] or f in fetch.EXTRA:
+                if m == j["guesser"] or f in fetch.LEADS:
                     with open(os.path.join(fetch.folder(m), f), "rb") as h:
                         while h.read(8 << 20):
                             pass

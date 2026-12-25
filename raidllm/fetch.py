@@ -59,14 +59,20 @@ def experts_ram(m):
 
 def share_size(m):
     """What every device has to store on disk."""
-    return m["shape"]["L"] * layer_ram(m, 0)
+    return (m["shape"]["L"] + m["shape"].get("ahead", 0)) * layer_ram(m, 0)
+
+
+def _quick(m):
+    """What the leader needs to guess with the model's own layer for it: a small copy of the last table, and two matrices."""
+    s = m["shape"]
+    return (s["vocab"] * 0.625 + 2 * s["d"]) * s["d"] if s.get("ahead") else 0
 
 
 def lead_size(m):
     """Extra disk that lets a device stand in for the main one."""
     s, g = m["shape"], CATALOG.get(m["guesser"])
     if not g:
-        return s["vocab"] * s["d"] * 4
+        return s["vocab"] * s["d"] * 4 + _quick(m)
     return s["vocab"] * s["d"] * 2.625 + share_size(g) + g["shape"]["vocab"] * g["shape"]["d"] * 2.625
 
 
@@ -74,7 +80,7 @@ def head_ram(m, ctx):
     """Extra RAM on the main device: output layer plus the guessing model."""
     total = 0
     if m["guesser"] is None:                  # words it copied from the text are its only guesses
-        return m["shape"]["vocab"] * m["shape"]["d"] * 2
+        return m["shape"]["vocab"] * m["shape"]["d"] * 2 + _quick(m)
     for x in (m, CATALOG[m["guesser"]]):
         total += x["shape"]["vocab"] * x["shape"]["d"] * (0.625 if x["q4"] else 2)
     return total + x["shape"]["L"] * layer_ram(x, ctx)
@@ -154,6 +160,7 @@ def _download(repo, file, size, digest, to, label):
 
 # ---- preparing
 EXTRA = ("head.safetensors", "tokenizer.json")      # needed only by a device that leads
+LEADS = EXTRA + ("guess.safetensors",)             # and this one, if the model has it
 
 
 def manifest(name):
@@ -178,7 +185,7 @@ def save_manifest(name, m):
 
 
 def layers_only(m):
-    return {f: v for f, v in m.items() if f not in EXTRA}
+    return {f: v for f, v in m.items() if f not in LEADS}
 
 
 def must(files):
@@ -194,7 +201,7 @@ def complete(name):
 def safe(name, files):
     """File names come from another device: nothing outside the model's folder."""
     return bool(re.fullmatch(r"[a-z0-9][a-z0-9.-]*", name)) and all(
-        f in EXTRA or re.fullmatch(r"config\.json|layer-\d{3}\.safetensors|experts-\d{3}-\d{2}\.bin", f) for f in files)
+        f in LEADS or re.fullmatch(r"config\.json|layer-\d{3}\.safetensors|experts-\d{3}-\d{2}\.bin", f) for f in files)
 
 
 def _write(path, file, tensors):
@@ -253,11 +260,11 @@ def _pack(tensors, q4):
     return out
 
 
-def _target(t, form=None):
+def _target(t, form=None, L=0):
     """Which output file and short name a downloaded tensor belongs to, or None."""
     if form == "deepseek":
         from .deepseek import target
-        return target(t)
+        return target(t, L)
     t, kind = t.removeprefix("model.").rsplit(".", 1)
     kind = "" if kind == "weight" else "/" + kind
     if t.startswith("layers."):
@@ -287,7 +294,7 @@ def prepare(name, say=print):
     parts, expect = {}, {}
 
     def expected(names):
-        for f, k in filter(None, (_target(t, form) for t in names)):
+        for f, k in filter(None, (_target(t, form, c.L) for t in names)):
             expect.setdefault(f, set()).add(k)
 
     def missing(f):
@@ -295,14 +302,14 @@ def prepare(name, say=print):
     if where:
         expected(where)
     for n, sh in enumerate(shards):
-        if where and not any(s == sh and (to := _target(t, form)) and missing(to[0]) for t, s in where.items()):
+        if where and not any(s == sh and (to := _target(t, form, c.L)) and missing(to[0]) for t, s in where.items()):
             continue                          # everything in this piece is already done
         local = os.path.join(raw, sh)
         _download(m["repo"], sh, *files[sh], local, f"{m['title']}, part {n + 1} of {len(shards)}")
         with Weights(local) as w:
             if not where:
                 expected(w.meta)
-            for (f, k), t in sorted((to, t) for t in w.meta if (to := _target(t, form))):
+            for (f, k), t in sorted((to, t) for t in w.meta if (to := _target(t, form, c.L))):
                 if missing(f):
                     parts.setdefault(f, {})[k] = w.get(t)
                     if set(parts[f]) == expect[f]:
@@ -330,8 +337,9 @@ def prepare(name, say=print):
     say("  Checking...")
     out = {f: [os.path.getsize(os.path.join(path, f)), sha(os.path.join(path, f))]
            for f in sorted(os.listdir(path))
-           if f == "config.json" or f in EXTRA or re.fullmatch(r"layer-\d+\.safetensors|experts-[\d-]+\.bin", f)}
-    if len(out) != m["shape"]["L"] * (1 + (len(_outputs("experts-", m)) if "experts" in m["shape"] else 0)) + 3:
+           if f == "config.json" or f in LEADS or re.fullmatch(r"layer-\d+\.safetensors|experts-[\d-]+\.bin", f)}
+    n = m["shape"].get("ahead", 0)
+    if len(out) != (m["shape"]["L"] + n) * (1 + (len(_outputs("experts-", m)) if "experts" in m["shape"] else 0)) + 3 + n:
         raise SystemExit("The model is incomplete. Run this again.")
     save_manifest(name, out)
     return path

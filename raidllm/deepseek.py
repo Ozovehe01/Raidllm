@@ -18,6 +18,8 @@ floating point for the experts. The word itself (its number) travels along with 
 because the table of the first layers needs it.
 """
 import math
+import os
+import time
 import numpy as np
 import torch
 from llvmlite import ir
@@ -25,7 +27,8 @@ from numba import njit, prange, types
 from numba.extending import intrinsic
 
 from . import experts as pools
-from .q4 import B, CPU, F, FAST, I32, I64, I8, KIND, _at, _ptr, _u8, _vec, sums32
+from .model import Guesser, Weights, choose
+from .q4 import Q4, B, CPU, F, FAST, I32, I64, I8, KIND, _at, _ptr, _u8, _vec, compress, sums32
 
 DT = torch.bfloat16
 FIXED = dict(FAST, fastmath=False)            # every rounding stays where it is written
@@ -44,6 +47,7 @@ def understand(cfg, c):
     cfg.theta, cfg.far = c["rope_theta"], dict(c["rope_scaling"], theta=c["compress_rope_theta"])
     cfg.kvh, cfg.hd = 1, (cfg.d + 2 * cfg.head + cfg.shd) // 2          # a remembered row, in two halves
     cfg.wide = cfg.streams * cfg.d + DIGITS
+    cfg.ahead = int(bool(c.get("num_nextn_predict_layers")) and os.path.exists(os.path.join(cfg.path, f"layer-{cfg.L:03d}.safetensors")))
 
 
 # ---- products with 8-bit floating point, bfloat16 or plain weights
@@ -582,6 +586,13 @@ def layer(c, i, w, x, kv, segs, pool, seen, near, far):
     return torch.cat([x.flatten(1), ends.float()], 1)
 
 
+def _last(x, fn, scale, base, norm, c):
+    """All streams become one."""
+    x = x[:, :-DIGITS].float()
+    z = fn.multiply(x).double() * torch.rsqrt(x.double().pow(2).mean(-1, keepdim=True) + c.eps)
+    return rms(_blend(x.reshape(len(x), c.streams, c.d), (torch.sigmoid(z * scale + base) + c.mix_eps).float()), norm, c.eps)
+
+
 class Ends:
     """Table of words, last mixture and output layer. Only the main device has these."""
 
@@ -604,17 +615,118 @@ class Ends:
 
     @torch.inference_mode()
     def logits(self, x):
-        c, x = self.cfg, x[:, :-DIGITS].float()
-        z = self.fn.multiply(x).double() * torch.rsqrt(x.double().pow(2).mean(-1, keepdim=True) + c.eps)
-        y = _blend(x.view(len(x), c.streams, c.d), (torch.sigmoid(z * self.scale + self.base) + c.mix_eps).float())
-        return self.out.multiply(rms(y, self.norm, c.eps))
+        return self.out.multiply(_last(x, self.fn, self.scale, self.base, self.norm, self.cfg))
+
+
+class Ahead(Guesser):
+    """Guesses with the layer that DeepSeek trained for it. That layer gets what the model thought
+    at the last word together with the word it chose, and says what follows after that. Its own
+    thoughts lead to one more guess, and so on, each less often right than the one before.
+    It needs no memory of the conversation: that makes a difference of two in a hundred guesses
+    (measured). The layer itself is worked out by one of the computers, see Head._tend."""
+    deep, most, per, MOST = True, None, 0.0, 7
+    SURE = [0.73, 0.5, 0.29, 0.18]               # how often the 1st, 2nd... guess in a row is right (measured), to begin with
+
+    def __init__(self, ends, path, ask):
+        self.ends, self.ask, self.sec, self.states, self.how, self.on = ends, ask, 0.05, {}, {}, False
+        f = Weights(os.path.join(path, "guess.safetensors"))
+        self.word, self.thought = (Matrix(f.get(k + ".weight"), f.get(k + ".scale")) for k in ("e_proj", "h_proj"))
+        self.nw, self.nt, self.norm = (f.get(k + ".weight").float() for k in ("enorm", "hnorm", "norm"))
+        self.fn, self.scale, self.base = Matrix(f.get("hc_head_fn").float()), f.get("hc_head_scale").double(), f.get("hc_head_base").double()
+        self.out = Q4(ends.f.get("quick.p"), ends.f.get("quick.s"))       # a third of the size, and good enough for a guess
+        self.out.multiply(torch.zeros(1, ends.cfg.d))         # compiles it and reads it once
+
+    # what the leader tells it
+    def learn(self, i, place, row):
+        """What the model itself thought at this place of a conversation."""
+        self.states[i] = {**{p: s for p, s in self.states.get(i, {}).items() if p > place}, place: (0, row)}
+
+    def cut(self, i):
+        """Its guesses for this conversation were wrong."""
+        self.states[i] = {p: s for p, s in self.states.get(i, {}).items() if not s[0]}
+
+    def forget(self, i):
+        self.states.pop(i, None)
+
+    def depth(self, i):
+        """How many guesses in a row its last one for this conversation was. 0: it was copied from the text."""
+        return self.how.get(i, 0)
+
+    def takes(self, n):
+        return self.sec * (1 + 0.3 * (n - 1))
+
+    def _way(self, i, n):
+        """The places it has to think about before it can say what follows n words: the last one, and
+        those before it since the last thought it still has. None if there is no thought to start from."""
+        s = self.states.get(i, {})
+        if n - 2 in s and s[n - 2][0] < self.MOST:
+            return [n - 2]
+        sure = [p for p, x in s.items() if not x[0] and p <= n - 2]
+        return list(range(max(sure), n - 1)) if sure and n - 1 - max(sure) <= self.MOST else None
+
+    @torch.inference_mode()
+    def _think(self, now):
+        """One step for each of [(lane, place of a thought, the word after that place)]. Returns its own thoughts."""
+        c, n = self.ends.cfg, len(now)
+        had = [self.states[i][p] for i, p, _ in now]
+        h = torch.stack([row for _, row in had])[:, :-DIGITS].float().reshape(n * c.streams, c.d)
+        e = self.ends.embed([t for *_, t in now])[:, :c.d].float()
+        x = self.thought.multiply(rms(h, self.nt, c.eps)).view(n, c.streams, c.d) + self.word.multiply(rms(e, self.nw, c.eps))[:, None]
+        y = self.ask(torch.cat([x.flatten(1), torch.zeros(n, DIGITS)], 1).to(DT), [[i * (self.MOST + 1) + d, 1] for (i, *_), (d, _) in zip(now, had)])
+        if y is None:                         # whoever does it is gone
+            return None
+        for (i, p, _), (d, _), row in zip(now, had, y):
+            self.states[i][p + 1] = d + 1, row
+        return y
+
+    def _name(self, thoughts):
+        """How likely each word is after these thoughts."""
+        return self.out.multiply(_last(thoughts, self.fn, self.scale, self.base, self.norm, self.ends.cfg))
+
+    def timed(self):
+        """How long does a guess take? The first ones are slower: things are read and prepared."""
+        had, took = self.states.get(0), []
+        for _ in range(3):
+            self.states[0], t0 = {0: (0, torch.zeros(self.ends.cfg.wide, dtype=DT))}, time.perf_counter()
+            if (y := self._think([(0, 0, 1)])) is None:
+                break
+            self._name(y)
+            took.append(time.perf_counter() - t0)
+        self.sec = min(took, default=self.sec)
+        self.states[0] = had or {}
+
+    def draft(self, asks, tick=None):
+        """asks: [(lane, its words, taste)]. Returns a guess for the next word of each, or None."""
+        out, todo = [self.echo(t) for _, t, _ in asks], {}
+        for j, (i, toks, _) in enumerate(asks):
+            self.how[i] = 0
+            if out[j] is None and self.on and (way := self._way(i, len(toks))):
+                todo[j] = way
+        while todo:
+            t0, n = time.perf_counter(), len(todo)
+            now = [(j, *asks[j], way.pop(0)) for j, way in todo.items()]
+            y = self._think([(i, p, toks[p + 1]) for _, i, toks, _, p in now])
+            if y is None:
+                break
+            done = [(r, j, i, toks, taste) for r, (j, i, toks, taste, _) in enumerate(now) if not todo[j]]
+            if done:
+                rows = self._name(y[[r for r, *_ in done]])
+                for (_, j, i, toks, taste), row in zip(done, rows):
+                    out[j], self.how[i] = choose(row, taste, len(toks)), self.states[i][len(toks) - 1][0]
+                    del todo[j]
+                self.sec += 0.2 * ((time.perf_counter() - t0) / (1 + 0.3 * (n - 1)) - self.sec)
+        return out
 
 
 # ---- from the published files to ours
-def target(t):
-    """Which of our files a published piece belongs to, and its name there. None: not needed."""
-    if t.startswith("mtp."):
-        return None
+def target(t, L):
+    """Which of our files a published piece belongs to, and its name there. L: how many layers the
+    model has. The one that guesses is kept like one more of them."""
+    if t.startswith("mtp.0."):
+        t = t[6:]
+        if t.split(".")[0].rsplit("_", 1)[0] not in ("attn", "ffn", "hc_attn", "hc_ffn"):
+            return "guess.safetensors", t
+        t = f"layers.{L}.{t}"
     if not t.startswith("layers."):
         return "head.safetensors", t
     _, i, rest = t.split(".", 2)
@@ -627,6 +739,8 @@ def target(t):
 def keep(ts):
     """The numbers themselves stay; only their labels are ones that every version of the format has."""
     out = {}
+    if "head.weight" in ts:                   # and a small copy of the last table, for guesses
+        out["quick.p"], out["quick.s"] = compress(ts["head.weight"].float())
     for k, t in ts.items():
         if k.endswith("tid2eid"):
             if t.max() > 255 or t.min() < 0:
