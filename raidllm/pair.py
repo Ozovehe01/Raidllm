@@ -11,6 +11,7 @@ from cryptography.exceptions import InvalidTag
 from cryptography.hazmat.primitives.ciphers.aead import ChaCha20Poly1305
 from spake2 import SPAKE2_A, SPAKE2_B
 from spake2.spake2 import SPAKEError
+from .disk import swap
 from .fetch import HOME
 from .net import PAIR, _exact
 from .succession import strength
@@ -44,7 +45,7 @@ def save(name, data):
     fd = os.open(_path(name) + ".part", os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)   # only this user
     with os.fdopen(fd, "w") as f:
         json.dump(data, f, indent=1)
-    os.replace(_path(name) + ".part", _path(name))
+    swap(_path(name) + ".part", _path(name))
 
 
 class Trusted:

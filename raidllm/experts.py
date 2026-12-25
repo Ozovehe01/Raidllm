@@ -19,6 +19,7 @@ import numpy as np
 import torch
 
 from . import net
+from .disk import swap
 
 PRIVATE = dict(flags=mmap.MAP_PRIVATE | mmap.MAP_ANONYMOUS) if hasattr(mmap, "MAP_PRIVATE") else {}      # Windows needs no flags
 
@@ -422,7 +423,7 @@ class Shared:
             for n in open_:
                 self.open.pop(n, None)
             if not open_ and at >= size and sha.hexdigest() == digest:
-                os.replace(path + ".part", path)
+                swap(path + ".part", path)
                 return True
             os.remove(path + ".part")
         return False

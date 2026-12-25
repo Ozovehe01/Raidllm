@@ -8,6 +8,8 @@ import hashlib, json, os, re, sys, time, urllib.request
 import torch
 from safetensors.torch import save_file
 
+from .disk import swap
+
 HOME = os.environ.get("RAIDLLM_HOME", os.path.join(os.path.expanduser("~"), ".raidllm"))
 CATALOG = json.load(open(os.path.join(os.path.dirname(__file__), "catalog.json")))
 if os.path.exists(os.path.join(HOME, "catalog.json")):        # models you prepared yourself
@@ -148,7 +150,7 @@ def _download(repo, file, size, digest, to, label):
                     print()
             if os.path.getsize(part) >= size:
                 if sha(part) == digest:
-                    return os.replace(part, to)
+                    return swap(part, to)
                 os.remove(part)
                 raise OSError("the file arrived damaged")
         except OSError as e:
@@ -178,10 +180,15 @@ def manifest(name):
 
 def save_manifest(name, m):
     p = os.path.join(folder(name), "manifest.json")
+    try:
+        if json.load(open(p)) == json.loads(json.dumps(m)):
+            return                            # nothing new
+    except (OSError, ValueError):
+        pass
     part = f"{p}.{os.getpid()}"
     with open(part, "w") as f:
         json.dump(m, f)
-    os.replace(part, p)
+    swap(part, p)
 
 
 def layers_only(m):
@@ -207,7 +214,7 @@ def safe(name, files):
 def _write(path, file, tensors):
     p = os.path.join(path, file)
     save_file({k: v.contiguous() for k, v in tensors.items()}, p + ".part")
-    os.replace(p + ".part", p)
+    swap(p + ".part", p)
 
 
 def _outputs(f, m):
@@ -244,7 +251,7 @@ def _write_experts(path, f, ts):
             for e in range(s * STRIPE, min(len(pieces[0]), (s + 1) * STRIPE)):
                 for x in pieces:
                     o.write(x[e].tobytes())
-        os.replace(p + ".part", p)
+        swap(p + ".part", p)
 
 
 def _pack(tensors, q4):
@@ -319,7 +326,7 @@ def prepare(name, say=print):
                             if f.startswith("experts-"):
                                 with open(os.path.join(path, f + ".part"), "wb") as o:
                                     o.write(deepseek.expert_file(ts))
-                                os.replace(os.path.join(path, f + ".part"), os.path.join(path, f))
+                                swap(os.path.join(path, f + ".part"), os.path.join(path, f))
                             else:
                                 _write(path, f, deepseek.keep(ts))
                         elif f.startswith("experts-"):

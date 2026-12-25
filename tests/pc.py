@@ -1,5 +1,6 @@
 """A computer for the tests: a real 'raidllm' program with its own home, and what a browser on it would do."""
 import http.client, json, os, re, secrets, shutil, subprocess, sys, threading, time
+sys.stdout.reconfigure(errors="replace")      # Windows cannot write every character into a file
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__))); sys.path.insert(0, ROOT)
 T0, new = time.monotonic(), lambda: secrets.token_hex(8)
 def step(x): print(f"{time.monotonic() - T0:5.1f}s {x}", flush=True)
